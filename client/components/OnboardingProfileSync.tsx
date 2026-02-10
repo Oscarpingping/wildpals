@@ -8,7 +8,7 @@ interface OnboardingProfileSyncProps {
 }
 
 export const OnboardingProfileSync: React.FC<OnboardingProfileSyncProps> = ({ children }) => {
-  const { user, profile, createProfileFromOnboardingData, hasOnboardingBasedProfile } = useAuth();
+  const { user, profile, session, createProfileFromOnboardingData, hasOnboardingBasedProfile } = useAuth();
   const { userProfile, isOnboardingComplete } = useOnboarding();
   const [syncAttempted, setSyncAttempted] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
@@ -17,13 +17,16 @@ export const OnboardingProfileSync: React.FC<OnboardingProfileSyncProps> = ({ ch
     const attemptProfileSync = async () => {
       // Only attempt sync once per session
       if (syncAttempted) return;
-      
-      // Only sync if user is authenticated
-      if (!user) return;
-      
+
+      // Only sync if user is fully authenticated (both user AND session token exist)
+      if (!user || !session?.access_token) {
+        console.log("Waiting for authentication: user=", !!user, "token=", !!session?.access_token);
+        return;
+      }
+
       // Only sync if onboarding is complete and has meaningful data
       if (!isOnboardingComplete || !hasOnboardingData(userProfile)) return;
-      
+
       // Only sync if current profile doesn't seem to be from onboarding
       if (hasOnboardingBasedProfile()) return;
 
@@ -44,6 +47,7 @@ export const OnboardingProfileSync: React.FC<OnboardingProfileSyncProps> = ({ ch
     attemptProfileSync();
   }, [
     user,
+    session,
     profile,
     userProfile,
     isOnboardingComplete,

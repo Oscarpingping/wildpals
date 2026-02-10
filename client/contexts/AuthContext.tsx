@@ -161,8 +161,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
 
   // Create profile from onboarding data
   const createProfileFromOnboardingData = async (onboardingProfile: UserProfile) => {
-    if (!user || !session?.access_token) {
-      throw new Error("User not authenticated");
+    if (!user) {
+      console.error("Auth error: User is not logged in");
+      throw new Error("User not authenticated - please log in first");
+    }
+
+    if (!session?.access_token) {
+      console.error("Auth error: Session token missing. Session state:", {
+        hasSession: !!session,
+        hasToken: !!session?.access_token,
+        user: user.email
+      });
+      throw new Error("Session token not available - authentication may not be complete");
     }
 
     try {
