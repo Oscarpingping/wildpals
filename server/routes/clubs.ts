@@ -1,6 +1,8 @@
 import { Request, Response } from "express";
 import { z } from "zod";
-import { supabaseAdmin, getUserFromToken } from "../lib/supabase";
+import { getUserFromToken } from "../lib/auth";
+import { from } from "../lib/db-helpers";
+import { db } from "../lib/postgres";
 
 // Club schema for validation
 const ClubSchema = z.object({
@@ -31,43 +33,31 @@ const UpdateRoleSchema = z.object({
 
 export const handleGetClubs = async (req: Request, res: Response) => {
   try {
-    if (!supabaseAdmin) {
-      return res.json([]);
-    }
-
     const { userId } = req.query as { userId?: string };
 
     if (userId) {
-      const { data: userClubs, error } = await supabaseAdmin
-        .from("club_memberships")
-        .select(
-          `
-          role,
-          status,
-          club:clubs(*)
-        `,
-        )
-        .eq("user_id", userId)
-        .eq("status", "approved");
+      // Get user's clubs with JOIN
+      const result = await db.query(
+        `SELECT 
+          cm.role,
+          cm.status,
+          c.*,
+          cm.role as "userRole"
+        FROM public.club_memberships cm
+        JOIN public.clubs c ON c.id = cm.club_id
+        WHERE cm.user_id = $1 AND cm.status = 'approved'
+        ORDER BY c.name`,
+        [userId]
+      );
 
-      if (error) {
-        console.error("Database error:", error);
-        return res.status(500).json({ error: "Failed to fetch user clubs" });
-      }
-
-      const clubs =
-        userClubs?.map((membership: any) => ({
-          ...membership.club,
-          userRole: membership.role,
-        })) || [];
-
-      return res.json(clubs);
+      return res.json(result.rows || []);
     }
 
-    const { data: clubs, error } = await supabaseAdmin
-      .from("clubs")
+    // Get all clubs
+    const { data: clubs, error } = await from("clubs")
       .select("*")
-      .order("name");
+      .orderBy("name")
+      .execute();
 
     if (error) {
       console.error("Database error:", error);
@@ -85,57 +75,49 @@ export const handleGetClub = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
 
-    const { data: club, error } = await supabaseAdmin
-      .from("clubs")
-      .select(
-        `
-        *,
-        memberships:club_memberships(
-          id,
-          role,
-          status,
-          requested_at,
-          message,
-          user:profiles(id, full_name, email)
-        )
-      `,
-      )
-      .eq("id", id)
-      .single();
+    // Get club with members and pending requests using JOIN
+    const result = await db.query(
+      `SELECT 
+        c.*,
+        json_agg(
+          CASE WHEN cm.status = 'approved' THEN
+            json_build_object(
+              'id', p.id,
+              'name', p.full_name,
+              'email', p.email,
+              'role', cm.role
+            )
+          END
+        ) FILTER (WHERE cm.status = 'approved') as members,
+        json_agg(
+          CASE WHEN cm.status = 'pending' THEN
+            json_build_object(
+              'id', cm.id,
+              'userId', p.id,
+              'userName', p.full_name,
+              'userEmail', p.email,
+              'message', cm.message,
+              'requestedAt', cm.requested_at
+            )
+          END
+        ) FILTER (WHERE cm.status = 'pending') as "pendingRequests"
+      FROM public.clubs c
+      LEFT JOIN public.club_memberships cm ON cm.club_id = c.id
+      LEFT JOIN auth.users p ON p.id = cm.user_id
+      WHERE c.id = $1
+      GROUP BY c.id`,
+      [id]
+    );
 
-    if (error) {
-      if ((error as any).code === "PGRST116") {
-        return res.status(404).json({ error: "Club not found" });
-      }
-      console.error("Database error:", error);
-      return res.status(500).json({ error: "Failed to fetch club" });
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: "Club not found" });
     }
 
-    const members =
-      club.memberships?.filter((m: any) => m.status === "approved") || [];
-    const pendingRequests =
-      club.memberships?.filter((m: any) => m.status === "pending") || [];
+    const club = result.rows[0];
+    club.members = club.members || [];
+    club.pendingRequests = club.pendingRequests || [];
 
-    const clubData = {
-      ...club,
-      members: members.map((m: any) => ({
-        id: m.user.id,
-        name: m.user.full_name,
-        email: m.user.email,
-        role: m.role,
-      })),
-      pendingRequests: pendingRequests.map((m: any) => ({
-        id: m.id,
-        userId: m.user.id,
-        userName: m.user.full_name,
-        userEmail: m.user.email,
-        message: m.message,
-        requestedAt: m.requested_at,
-      })),
-      memberships: undefined,
-    } as any;
-
-    res.json(clubData);
+    res.json(club);
   } catch (error) {
     console.error("Server error:", error);
     res.status(500).json({ error: "Failed to fetch club" });
@@ -151,16 +133,16 @@ export const handleUpdateClub = async (req: Request, res: Response) => {
       return res.status(401).json({ error: "Authentication required" });
     }
 
-    const { data: membership } = await supabaseAdmin
-      .from("club_memberships")
+    // Check if user is a manager
+    const { data: membership, error: membershipError } = await from("club_memberships")
       .select("*")
       .eq("club_id", id)
       .eq("user_id", user.id)
       .eq("role", "manager")
       .eq("status", "approved")
-      .single();
+      .execute();
 
-    if (!membership) {
+    if (membershipError || !membership || membership.length === 0) {
       return res
         .status(403)
         .json({ error: "Only club managers can update club information" });
@@ -168,19 +150,17 @@ export const handleUpdateClub = async (req: Request, res: Response) => {
 
     const validatedUpdates = ClubSchema.partial().parse(req.body);
 
-    const { data: updatedClub, error } = await supabaseAdmin
-      .from("clubs")
+    const { data: updatedClub, error } = await from("clubs")
       .update(validatedUpdates)
       .eq("id", id)
-      .select("*")
-      .single();
+      .execute();
 
     if (error) {
       console.error("Database error:", error);
       return res.status(500).json({ error: "Failed to update club" });
     }
 
-    res.json(updatedClub);
+    res.json(updatedClub && updatedClub.length > 0 ? updatedClub[0] : {});
   } catch (error) {
     if (error instanceof z.ZodError) {
       res
@@ -204,61 +184,59 @@ export const handleJoinRequest = async (req: Request, res: Response) => {
 
     const requestData = JoinRequestSchema.parse(req.body);
 
-    const { data: club } = await supabaseAdmin
-      .from("clubs")
+    // Check if club exists
+    const { data: club, error: clubError } = await from("clubs")
       .select("id")
       .eq("id", id)
-      .single();
+      .execute();
 
-    if (!club) {
+    if (clubError || !club || club.length === 0) {
       return res.status(404).json({ error: "Club not found" });
     }
 
-    const { data: existingMembership } = await supabaseAdmin
-      .from("club_memberships")
+    // Check for existing membership
+    const { data: existingMembership } = await from("club_memberships")
       .select("*")
       .eq("club_id", id)
       .eq("user_id", user.id)
-      .single();
+      .execute();
 
-    if (existingMembership) {
-      if (existingMembership.status === "approved") {
+    if (existingMembership && existingMembership.length > 0) {
+      const membership = existingMembership[0];
+      if (membership.status === "approved") {
         return res
           .status(400)
           .json({ error: "You are already a member of this club" });
-      } else if (existingMembership.status === "pending") {
+      } else if (membership.status === "pending") {
         return res
           .status(400)
           .json({ error: "You already have a pending request for this club" });
       }
     }
 
-    const { data: newRequest, error } = await supabaseAdmin
-      .from("club_memberships")
-      .insert({
-        club_id: id,
-        user_id: user.id,
-        message: requestData.message,
-        status: "pending",
-      })
-      .select(
-        `
-        *,
-        user:profiles(id, full_name, email)
-      `,
-      )
-      .single();
+    // Create join request with user info
+    const result = await db.query(
+      `INSERT INTO public.club_memberships (club_id, user_id, message, status)
+       VALUES ($1, $2, $3, 'pending')
+       RETURNING 
+         id,
+         club_id,
+         user_id,
+         message,
+         status,
+         requested_at,
+         (SELECT full_name FROM auth.users WHERE id = $2) as user_full_name,
+         (SELECT email FROM auth.users WHERE id = $2) as user_email`,
+      [id, user.id, requestData.message || null]
+    );
 
-    if (error) {
-      console.error("Database error:", error);
-      return res.status(500).json({ error: "Failed to create join request" });
-    }
+    const newRequest = result.rows[0];
 
     res.status(201).json({
       id: newRequest.id,
-      userId: newRequest.user.id,
-      userName: newRequest.user.full_name,
-      userEmail: newRequest.user.email,
+      userId: newRequest.user_id,
+      userName: newRequest.user_full_name,
+      userEmail: newRequest.user_email,
       message: newRequest.message,
       requestedAt: newRequest.requested_at,
       status: newRequest.status,
@@ -284,29 +262,29 @@ export const handleApproveRequest = async (req: Request, res: Response) => {
       return res.status(401).json({ error: "Authentication required" });
     }
 
-    const { data: membership } = await supabaseAdmin
-      .from("club_memberships")
+    // Check if user is a manager
+    const { data: membership, error: membershipError } = await from("club_memberships")
       .select("*")
       .eq("club_id", id)
       .eq("user_id", user.id)
       .eq("role", "manager")
       .eq("status", "approved")
-      .single();
+      .execute();
 
-    if (!membership) {
+    if (membershipError || !membership || membership.length === 0) {
       return res
         .status(403)
         .json({ error: "Only club managers can approve requests" });
     }
 
-    const { error } = await supabaseAdmin
-      .from("club_memberships")
+    const { error } = await from("club_memberships")
       .update({
         status: "approved",
         approved_at: new Date().toISOString(),
       })
       .eq("id", requestId)
-      .eq("club_id", id);
+      .eq("club_id", id)
+      .execute();
 
     if (error) {
       console.error("Database error:", error);
@@ -329,26 +307,26 @@ export const handleDenyRequest = async (req: Request, res: Response) => {
       return res.status(401).json({ error: "Authentication required" });
     }
 
-    const { data: membership } = await supabaseAdmin
-      .from("club_memberships")
+    // Check if user is a manager
+    const { data: membership, error: membershipError } = await from("club_memberships")
       .select("*")
       .eq("club_id", id)
       .eq("user_id", user.id)
       .eq("role", "manager")
       .eq("status", "approved")
-      .single();
+      .execute();
 
-    if (!membership) {
+    if (membershipError || !membership || membership.length === 0) {
       return res
         .status(403)
         .json({ error: "Only club managers can deny requests" });
     }
 
-    const { error } = await supabaseAdmin
-      .from("club_memberships")
+    const { error } = await from("club_memberships")
       .delete()
       .eq("id", requestId)
-      .eq("club_id", id);
+      .eq("club_id", id)
+      .execute();
 
     if (error) {
       console.error("Database error:", error);
@@ -376,18 +354,17 @@ export const handleCreateClub = async (req: Request, res: Response) => {
       .replace(/[^a-z0-9]/g, "-")
       .replace(/-+/g, "-");
 
-    const { data: newClub, error: clubError } = await supabaseAdmin
-      .from("clubs")
+    // Create club
+    const { data: newClub, error: clubError } = await from("clubs")
       .insert({
         id: clubId,
         ...validatedData,
         created_by: user.id,
       })
-      .select("*")
-      .single();
+      .execute();
 
     if (clubError) {
-      if ((clubError as any).code === "23505") {
+      if (clubError.message && clubError.message.includes("duplicate key")) {
         return res
           .status(400)
           .json({ error: "A club with this name already exists" });
@@ -396,21 +373,22 @@ export const handleCreateClub = async (req: Request, res: Response) => {
       return res.status(500).json({ error: "Failed to create club" });
     }
 
-    const { error: membershipError } = await supabaseAdmin
-      .from("club_memberships")
+    // Add creator as manager
+    const { error: membershipError } = await from("club_memberships")
       .insert({
         club_id: clubId,
         user_id: user.id,
         role: "manager",
         status: "approved",
         approved_at: new Date().toISOString(),
-      });
+      })
+      .execute();
 
     if (membershipError) {
       console.error("Membership error:", membershipError);
     }
 
-    res.status(201).json(newClub);
+    res.status(201).json(newClub && newClub.length > 0 ? newClub[0] : { id: clubId, ...validatedData });
   } catch (error) {
     if (error instanceof z.ZodError) {
       res
@@ -431,20 +409,13 @@ export const handleGetUserClubMemberships = async (
     const user = await getUserFromToken(req.headers.authorization || "");
 
     if (!user) {
-      if (!supabaseAdmin) {
-        return res.json([]);
-      }
       return res.status(401).json({ error: "Authentication required" });
     }
 
-    if (!supabaseAdmin) {
-      return res.json([]);
-    }
-
-    const { data, error } = await supabaseAdmin
-      .from("club_memberships")
+    const { data, error } = await from("club_memberships")
       .select("*")
-      .eq("user_id", user.id);
+      .eq("user_id", user.id)
+      .execute();
 
     if (error) {
       console.error("Database error:", error);
@@ -467,15 +438,11 @@ export const handleLeaveClub = async (req: Request, res: Response) => {
       return res.status(401).json({ error: "Authentication required" });
     }
 
-    if (!supabaseAdmin) {
-      return res.json({ message: "Left club successfully (demo mode)" });
-    }
-
-    const { error } = await supabaseAdmin
-      .from("club_memberships")
+    const { error } = await from("club_memberships")
       .delete()
       .eq("club_id", id)
-      .eq("user_id", user.id);
+      .eq("user_id", user.id)
+      .execute();
 
     if (error) {
       console.error("Database error:", error);
@@ -498,31 +465,27 @@ export const handleRemoveMember = async (req: Request, res: Response) => {
       return res.status(401).json({ error: "Authentication required" });
     }
 
-    if (!supabaseAdmin) {
-      return res.json({ message: "Member removed (demo mode)" });
-    }
-
-    const { data: manager } = await supabaseAdmin
-      .from("club_memberships")
+    // Check if user is a manager
+    const { data: manager, error: managerError } = await from("club_memberships")
       .select("*")
       .eq("club_id", id)
       .eq("user_id", user.id)
       .eq("role", "manager")
       .eq("status", "approved")
-      .single();
+      .execute();
 
-    if (!manager) {
+    if (managerError || !manager || manager.length === 0) {
       return res
         .status(403)
         .json({ error: "Only club managers can remove members" });
     }
 
-    const { error } = await supabaseAdmin
-      .from("club_memberships")
+    const { error } = await from("club_memberships")
       .delete()
       .eq("club_id", id)
       .eq("user_id", userId)
-      .eq("status", "approved");
+      .eq("status", "approved")
+      .execute();
 
     if (error) {
       console.error("Database error:", error);
@@ -547,31 +510,27 @@ export const handleUpdateMemberRole = async (req: Request, res: Response) => {
       return res.status(401).json({ error: "Authentication required" });
     }
 
-    if (!supabaseAdmin) {
-      return res.json({ message: "Role updated (demo mode)" });
-    }
-
-    const { data: manager } = await supabaseAdmin
-      .from("club_memberships")
+    // Check if user is a manager
+    const { data: manager, error: managerError } = await from("club_memberships")
       .select("*")
       .eq("club_id", id)
       .eq("user_id", user.id)
       .eq("role", "manager")
       .eq("status", "approved")
-      .single();
+      .execute();
 
-    if (!manager) {
+    if (managerError || !manager || manager.length === 0) {
       return res
         .status(403)
         .json({ error: "Only club managers can update roles" });
     }
 
-    const { error } = await supabaseAdmin
-      .from("club_memberships")
+    const { error } = await from("club_memberships")
       .update({ role })
       .eq("club_id", id)
       .eq("user_id", userId)
-      .eq("status", "approved");
+      .eq("status", "approved")
+      .execute();
 
     if (error) {
       console.error("Database error:", error);

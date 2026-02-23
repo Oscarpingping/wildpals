@@ -2,10 +2,26 @@ import express from "express";
 import multer from "multer";
 import path from "path";
 import crypto from "crypto";
+import fs from "fs";
 import { z } from "zod";
-import { supabaseAdmin, getUserFromToken } from "../lib/supabase.js";
+import { getUserFromToken } from "../lib/auth";
+import { from } from "../lib/db-helpers";
+import { db } from "../lib/postgres";
 
 const router = express.Router();
+
+// Create uploads directory if it doesn't exist
+const UPLOADS_DIR = path.join(process.cwd(), 'uploads');
+const PROFILE_IMAGES_DIR = path.join(UPLOADS_DIR, 'profile-images');
+const CLUB_IMAGES_DIR = path.join(UPLOADS_DIR, 'club-images');
+const ACTIVITY_IMAGES_DIR = path.join(UPLOADS_DIR, 'activity-images');
+
+// Ensure directories exist
+[UPLOADS_DIR, PROFILE_IMAGES_DIR, CLUB_IMAGES_DIR, ACTIVITY_IMAGES_DIR].forEach(dir => {
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+});
 
 // Configure multer for file uploads
 const storage = multer.memoryStorage();
@@ -29,10 +45,6 @@ const upload = multer({
 async function getAuthenticatedUser(req: express.Request) {
   const authHeader = req.headers.authorization;
   if (!authHeader) {
-    // Return demo user in development for testing
-    if (process.env.NODE_ENV !== "production") {
-      return { id: "demo-user-id", email: "demo@example.com" };
-    }
     return null;
   }
   return await getUserFromToken(authHeader);
@@ -66,77 +78,31 @@ router.post('/profile-image', upload.single('image'), async (req, res) => {
     const { userId } = uploadProfileImageSchema.parse(req.body);
     const targetUserId = userId || user.id;
 
-    // Only allow users to upload their own profile image (or demo mode)
-    if (user.id !== "demo-user-id" && user.id !== targetUserId) {
+    // Only allow users to upload their own profile image
+    if (user.id !== targetUserId) {
       return res.status(403).json({ success: false, message: 'Cannot upload image for another user' });
-    }
-
-    if (!supabaseAdmin) {
-      // In demo mode, convert image to base64 data URL for immediate use
-      const base64 = req.file.buffer.toString('base64');
-      const dataUrl = `data:${req.file.mimetype};base64,${base64}`;
-
-      return res.json({
-        success: true,
-        data: { url: dataUrl },
-        message: 'Profile image uploaded successfully (demo mode)'
-      });
     }
 
     // Generate unique filename
     const fileExtension = path.extname(req.file.originalname);
-    const fileName = `${targetUserId}/${crypto.randomUUID()}${fileExtension}`;
+    const fileName = `${targetUserId}-${crypto.randomUUID()}${fileExtension}`;
+    const filePath = path.join(PROFILE_IMAGES_DIR, fileName);
 
-    // Upload to Supabase Storage
-    const { data, error } = await supabaseAdmin.storage
-      .from('profile-images')
-      .upload(fileName, req.file.buffer, {
-        contentType: req.file.mimetype,
-        upsert: false,
-      });
+    // Save file to disk
+    fs.writeFileSync(filePath, req.file.buffer);
 
-    if (error) {
-      console.error('Storage upload error:', error);
-
-      // If bucket doesn't exist, fall back to demo mode (base64)
-      if (error.message?.includes('Bucket not found') || error.status === 404) {
-        console.log('Storage bucket not found, falling back to demo mode');
-        const base64 = req.file.buffer.toString('base64');
-        const dataUrl = `data:${req.file.mimetype};base64,${base64}`;
-
-        return res.json({
-          success: true,
-          data: { url: dataUrl },
-          message: 'Profile image uploaded successfully (demo mode - storage not configured)'
-        });
-      }
-
-      return res.status(500).json({ success: false, message: 'Failed to upload image' });
-    }
-
-    // Get public URL
-    const { data: urlData } = supabaseAdmin.storage
-      .from('profile-images')
-      .getPublicUrl(fileName);
+    // Generate public URL (relative to server)
+    const publicUrl = `/uploads/profile-images/${fileName}`;
 
     // Update user profile with new image URL
-    const { error: updateError } = await supabaseAdmin
-      .from('profiles')
-      .update({ profile_image: urlData.publicUrl })
-      .eq('id', targetUserId);
-
-    if (updateError) {
-      console.error('Profile update error:', updateError);
-      // Clean up uploaded file if profile update fails
-      await supabaseAdmin.storage
-        .from('profile-images')
-        .remove([fileName]);
-      return res.status(500).json({ success: false, message: 'Failed to update profile' });
-    }
+    await db.query(
+      `UPDATE profiles SET profile_image = $1 WHERE id = $2`,
+      [publicUrl, targetUserId]
+    );
 
     res.json({ 
       success: true, 
-      data: { url: urlData.publicUrl },
+      data: { url: publicUrl },
       message: 'Profile image uploaded successfully'
     });
 
@@ -177,104 +143,38 @@ router.post('/club-image', upload.single('image'), async (req, res) => {
 
     const { clubId } = uploadClubImageSchema.parse(req.body);
 
-    if (!supabaseAdmin) {
-      // In demo mode, convert image to base64 data URL for immediate use
-      const base64 = req.file.buffer.toString('base64');
-      const dataUrl = `data:${req.file.mimetype};base64,${base64}`;
+    // Check if user is club manager
+    const membershipResult = await db.query(
+      `SELECT role, status FROM club_memberships 
+       WHERE club_id = $1 AND user_id = $2`,
+      [clubId, user.id]
+    );
 
-      return res.json({
-        success: true,
-        data: { url: dataUrl },
-        message: 'Club image uploaded successfully (demo mode)'
-      });
-    }
-
-    // Also check if we're in demo user mode
-    if (user.id === "demo-user-id") {
-      console.log('Demo user detected, using demo mode for club image upload');
-      const base64 = req.file.buffer.toString('base64');
-      const dataUrl = `data:${req.file.mimetype};base64,${base64}`;
-
-      return res.json({
-        success: true,
-        data: { url: dataUrl },
-        message: 'Club image uploaded successfully (demo mode)'
-      });
-    }
-
-    // Check if user is club manager (with fallback for demo mode)
-    try {
-      const { data: membership, error: membershipError } = await supabaseAdmin
-        .from('club_memberships')
-        .select('role, status')
-        .eq('club_id', clubId)
-        .eq('user_id', user.id)
-        .single();
-
-      // If table doesn't exist or other DB error, fall back to demo mode
-      if (membershipError && (membershipError.code === 'PGRST200' || membershipError.code === '42P01')) {
-        console.log('Club memberships table not found, allowing upload in demo mode');
-      } else if (!membership || membership.role !== 'manager' || membership.status !== 'approved') {
-        return res.status(403).json({ success: false, message: 'Only club managers can upload club images' });
-      }
-    } catch (dbError) {
-      console.log('Database error checking club membership, allowing demo upload:', dbError);
+    const membership = membershipResult.rows[0];
+    if (!membership || membership.role !== 'manager' || membership.status !== 'approved') {
+      return res.status(403).json({ success: false, message: 'Only club managers can upload club images' });
     }
 
     // Generate unique filename
     const fileExtension = path.extname(req.file.originalname);
-    const fileName = `${clubId}/${crypto.randomUUID()}${fileExtension}`;
+    const fileName = `${clubId}-${crypto.randomUUID()}${fileExtension}`;
+    const filePath = path.join(CLUB_IMAGES_DIR, fileName);
 
-    // Upload to Supabase Storage
-    const { data, error } = await supabaseAdmin.storage
-      .from('club-images')
-      .upload(fileName, req.file.buffer, {
-        contentType: req.file.mimetype,
-        upsert: false,
-      });
+    // Save file to disk
+    fs.writeFileSync(filePath, req.file.buffer);
 
-    if (error) {
-      console.error('Storage upload error:', error);
-
-      // If bucket doesn't exist, fall back to demo mode (base64)
-      if (error.message?.includes('Bucket not found') || error.status === 404) {
-        console.log('Storage bucket not found, falling back to demo mode');
-        const base64 = req.file.buffer.toString('base64');
-        const dataUrl = `data:${req.file.mimetype};base64,${base64}`;
-
-        return res.json({
-          success: true,
-          data: { url: dataUrl },
-          message: 'Club image uploaded successfully (demo mode - storage not configured)'
-        });
-      }
-
-      return res.status(500).json({ success: false, message: 'Failed to upload image' });
-    }
-
-    // Get public URL
-    const { data: urlData } = supabaseAdmin.storage
-      .from('club-images')
-      .getPublicUrl(fileName);
+    // Generate public URL (relative to server)
+    const publicUrl = `/uploads/club-images/${fileName}`;
 
     // Update club with new image URL
-    const { error: updateError } = await supabaseAdmin
-      .from('clubs')
-      .update({ profile_image: urlData.publicUrl })
-      .eq('id', clubId);
-
-    if (updateError) {
-      console.error('Club update error:', updateError);
-      // Clean up uploaded file if club update fails
-      await supabaseAdmin.storage
-        .from('club-images')
-        .remove([fileName]);
-      return res.status(500).json({ success: false, message: 'Failed to update club' });
-    }
+    await db.query(
+      `UPDATE clubs SET profile_image = $1 WHERE id = $2`,
+      [publicUrl, clubId]
+    );
 
     res.json({ 
       success: true, 
-      data: { url: urlData.publicUrl },
+      data: { url: publicUrl },
       message: 'Club image uploaded successfully'
     });
 
@@ -301,68 +201,31 @@ router.post('/activity-image', upload.single('image'), async (req, res) => {
 
     const { activityId } = uploadActivityImageSchema.parse(req.body);
 
-    if (!supabaseAdmin) {
-      // In demo mode, convert image to base64 data URL for immediate use
-      const base64 = req.file.buffer.toString('base64');
-      const dataUrl = `data:${req.file.mimetype};base64,${base64}`;
-
-      return res.json({
-        success: true,
-        data: { url: dataUrl },
-        message: 'Activity image uploaded successfully (demo mode)'
-      });
-    }
-
     // Check if user is activity organizer
-    const { data: activity } = await supabaseAdmin
-      .from('activities')
-      .select('organizer_id')
-      .eq('id', activityId)
-      .single();
+    const activityResult = await db.query(
+      `SELECT organizer_id FROM activities WHERE id = $1`,
+      [activityId]
+    );
 
+    const activity = activityResult.rows[0];
     if (!activity || activity.organizer_id !== user.id) {
       return res.status(403).json({ success: false, message: 'Only activity organizers can upload activity images' });
     }
 
     // Generate unique filename
     const fileExtension = path.extname(req.file.originalname);
-    const fileName = `${activityId}/${crypto.randomUUID()}${fileExtension}`;
+    const fileName = `${activityId}-${crypto.randomUUID()}${fileExtension}`;
+    const filePath = path.join(ACTIVITY_IMAGES_DIR, fileName);
 
-    // Upload to Supabase Storage
-    const { data, error } = await supabaseAdmin.storage
-      .from('activity-images')
-      .upload(fileName, req.file.buffer, {
-        contentType: req.file.mimetype,
-        upsert: false,
-      });
+    // Save file to disk
+    fs.writeFileSync(filePath, req.file.buffer);
 
-    if (error) {
-      console.error('Storage upload error:', error);
-
-      // If bucket doesn't exist, fall back to demo mode (base64)
-      if (error.message?.includes('Bucket not found') || error.status === 404) {
-        console.log('Storage bucket not found, falling back to demo mode');
-        const base64 = req.file.buffer.toString('base64');
-        const dataUrl = `data:${req.file.mimetype};base64,${base64}`;
-
-        return res.json({
-          success: true,
-          data: { url: dataUrl },
-          message: 'Activity image uploaded successfully (demo mode - storage not configured)'
-        });
-      }
-
-      return res.status(500).json({ success: false, message: 'Failed to upload image' });
-    }
-
-    // Get public URL
-    const { data: urlData } = supabaseAdmin.storage
-      .from('activity-images')
-      .getPublicUrl(fileName);
+    // Generate public URL (relative to server)
+    const publicUrl = `/uploads/activity-images/${fileName}`;
 
     res.json({ 
       success: true, 
-      data: { url: urlData.publicUrl },
+      data: { url: publicUrl },
       message: 'Activity image uploaded successfully'
     });
 
@@ -383,48 +246,30 @@ router.delete('/profile-image', async (req, res) => {
       return res.status(401).json({ success: false, message: 'Unauthorized' });
     }
 
-    if (!supabaseAdmin) {
-      return res.json({ 
-        success: true,
-        message: 'Profile image deleted successfully (demo mode)'
-      });
-    }
-
     // Get current profile image
-    const { data: profile } = await supabaseAdmin
-      .from('profiles')
-      .select('profile_image')
-      .eq('id', user.id)
-      .single();
+    const profileResult = await db.query(
+      `SELECT profile_image FROM profiles WHERE id = $1`,
+      [user.id]
+    );
 
+    const profile = profileResult.rows[0];
     if (!profile?.profile_image) {
       return res.status(404).json({ success: false, message: 'No profile image to delete' });
     }
 
-    // Extract filename from URL
-    const url = new URL(profile.profile_image);
-    const pathParts = url.pathname.split('/');
-    const fileName = pathParts.slice(-2).join('/'); // userId/filename
-
-    // Delete from storage
-    const { error } = await supabaseAdmin.storage
-      .from('profile-images')
-      .remove([fileName]);
-
-    if (error) {
-      console.error('Storage delete error:', error);
+    // Extract filename from URL and delete file if it's a local file
+    if (profile.profile_image.startsWith('/uploads/')) {
+      const filePath = path.join(process.cwd(), profile.profile_image);
+      if (fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+      }
     }
 
     // Update profile to remove image URL
-    const { error: updateError } = await supabaseAdmin
-      .from('profiles')
-      .update({ profile_image: null })
-      .eq('id', user.id);
-
-    if (updateError) {
-      console.error('Profile update error:', updateError);
-      return res.status(500).json({ success: false, message: 'Failed to update profile' });
-    }
+    await db.query(
+      `UPDATE profiles SET profile_image = NULL WHERE id = $1`,
+      [user.id]
+    );
 
     res.json({ 
       success: true,

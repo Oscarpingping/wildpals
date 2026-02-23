@@ -1,4 +1,4 @@
-import { supabaseAdmin } from './supabase.js';
+import { db } from './postgres.js';
 
 export interface DatabaseConfig {
   isConnected: boolean;
@@ -27,37 +27,33 @@ export class DatabaseManager {
 
   private async checkConnection(): Promise<void> {
     try {
-      // Check if Supabase is configured
-      if (!supabaseAdmin) {
+      // Check if database is configured
+      const dbHost = process.env.DB_HOST;
+      const dbName = process.env.DB_NAME;
+      
+      if (!dbHost || !dbName) {
         this.config = {
           isConnected: false,
           hasValidConfig: false,
-          error: 'Supabase not configured - missing environment variables'
+          error: 'Database not configured - missing DB_HOST or DB_NAME environment variables'
         };
         return;
       }
 
       // Test the connection
-      const { data, error } = await supabaseAdmin
-        .from('profiles')
-        .select('id')
-        .limit(1);
-
-      if (error) {
-        throw error;
-      }
+      const result = await db.query('SELECT 1 FROM public.profiles LIMIT 1');
 
       this.config = {
         isConnected: true,
         hasValidConfig: true,
-        url: process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL,
+        url: `postgresql://${dbHost}:${process.env.DB_PORT || 5432}/${dbName}`,
       };
 
       console.log('✅ Database connection successful');
     } catch (error) {
       this.config = {
         isConnected: false,
-        hasValidConfig: !!supabaseAdmin,
+        hasValidConfig: !!(process.env.DB_HOST && process.env.DB_NAME),
         error: error instanceof Error ? error.message : 'Unknown database error'
       };
       
@@ -75,23 +71,27 @@ export class DatabaseManager {
   }
 
   public async ensureTablesExist(): Promise<boolean> {
-    if (!supabaseAdmin) {
+    if (!db.isHealthy()) {
       console.error('Database not configured');
       return false;
     }
 
     try {
-      // Check if essential tables exist
+      // Check if essential tables exist in public schema
       const tables = ['profiles', 'clubs', 'activities', 'club_memberships'];
       
       for (const table of tables) {
-        const { error } = await supabaseAdmin
-          .from(table)
-          .select('*')
-          .limit(1);
+        const result = await db.query(
+          `SELECT EXISTS (
+            SELECT FROM information_schema.tables 
+            WHERE table_schema = 'public' 
+            AND table_name = $1
+          )`,
+          [table]
+        );
         
-        if (error) {
-          console.error(`Table '${table}' check failed:`, error.message);
+        if (!result.rows[0].exists) {
+          console.error(`Table 'public.${table}' does not exist`);
           return false;
         }
       }
@@ -105,9 +105,13 @@ export class DatabaseManager {
   }
 
   public async initializeDatabase(): Promise<boolean> {
-    if (!supabaseAdmin) {
-      console.error('Cannot initialize database - Supabase not configured');
-      return false;
+    if (!db.isHealthy()) {
+      try {
+        await db.connect();
+      } catch (error) {
+        console.error('Cannot initialize database - connection failed');
+        return false;
+      }
     }
 
     try {
@@ -148,11 +152,13 @@ export class DatabaseManager {
       status: this.getConnectionStatus(),
       timestamp: new Date().toISOString(),
       config: {
-        hasSupabaseUrl: !!(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL),
-        hasServiceKey: !!process.env.SUPABASE_SERVICE_ROLE_KEY,
+        hasDbHost: !!process.env.DB_HOST,
+        hasDbName: !!process.env.DB_NAME,
+        hasDbUser: !!process.env.DB_USER,
         isProduction: process.env.NODE_ENV === 'production',
       },
       error: this.config.error,
+      pool: db.getConnectionStats(),
     };
   }
 }
@@ -167,27 +173,25 @@ export function validateEnvironmentVariables(): {
   warnings: string[];
 } {
   const required = [
-    'SUPABASE_URL',
-    'VITE_SUPABASE_URL',
-    'SUPABASE_SERVICE_ROLE_KEY'
+    'DB_HOST',
+    'DB_NAME',
+    'DB_USER'
   ];
 
   const optional = [
-    'VITE_SUPABASE_ANON_KEY'
+    'DB_PASSWORD',
+    'DB_PORT'
   ];
 
   const missing: string[] = [];
   const warnings: string[] = [];
 
-  // Check required variables (at least one of SUPABASE_URL or VITE_SUPABASE_URL)
-  const hasUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
-  if (!hasUrl) {
-    missing.push('SUPABASE_URL or VITE_SUPABASE_URL');
-  }
-
-  if (!process.env.SUPABASE_SERVICE_ROLE_KEY) {
-    missing.push('SUPABASE_SERVICE_ROLE_KEY');
-  }
+  // Check required variables
+  required.forEach(key => {
+    if (!process.env[key]) {
+      missing.push(key);
+    }
+  });
 
   // Check optional variables
   optional.forEach(key => {
@@ -212,6 +216,6 @@ export async function getDatabaseStatus() {
   return {
     environment: envValidation,
     connection: healthCheck,
-    supabaseAdmin: !!supabaseAdmin,
+    database: db.getConnectionStats(),
   };
 }

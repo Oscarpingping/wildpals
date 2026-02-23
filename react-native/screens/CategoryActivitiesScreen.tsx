@@ -1,17 +1,8 @@
-import React from "react";
-import { View, StyleSheet } from "react-native";
-import CategoryActivities from "../components/CategoryActivities";
-import { useActivities } from "../contexts/ActivitiesContext";
+import React from 'react';
+import PlaceholderScreen from './PlaceholderScreen';
 
-export default function CategoryActivitiesScreen() {
-  const { activities } = useActivities();
-  return (
-    <View style={styles.container}>
-      <CategoryActivities activities={activities} />
-    </View>
-  );
-}
+const CategoryActivitiesScreen = () => {
+  return <PlaceholderScreen title="Category Activities" subtitle="Browse by category" />;
+};
 
-const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#fff" },
-});
+export default CategoryActivitiesScreen;

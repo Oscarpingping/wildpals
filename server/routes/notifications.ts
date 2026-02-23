@@ -1,6 +1,8 @@
 import { Request, Response } from "express";
 import { z } from "zod";
-import { supabaseAdmin, getUserFromToken } from "../lib/supabase";
+import { getUserFromToken } from "../lib/auth";
+import { from } from "../lib/db-helpers";
+import { db } from "../lib/postgres";
 
 const MarkReadSchema = z.object({
   notification_id: z.string().uuid(),
@@ -16,48 +18,17 @@ const CreateNotificationSchema = z.object({
 
 export const handleGetNotifications = async (req: Request, res: Response) => {
   try {
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      // Return demo notifications for development
-      const demoNotifications = [
-        {
-          id: "demo-1",
-          type: "activity_joined",
-          title: "New participant joined your activity",
-          message: "Someone joined your climbing session",
-          read_at: null,
-          created_at: new Date().toISOString(),
-          data: { activity_id: "demo-activity-1" }
-        },
-        {
-          id: "demo-2", 
-          type: "follower",
-          title: "New follower",
-          message: "You have a new follower",
-          read_at: new Date().toISOString(),
-          created_at: new Date(Date.now() - 86400000).toISOString(),
-          data: { follower_id: "demo-user-2" }
-        }
-      ];
-      return res.json({ success: true, data: demoNotifications });
-    }
-
     const user = await getUserFromToken(req.headers.authorization || "");
     if (!user) {
       return res.status(401).json({ error: "Authentication required" });
     }
 
-    const { data: notifications, error } = await supabaseAdmin
-      .from("notifications")
+    const { data: notifications } = await from("notifications")
       .select("*")
       .eq("user_id", user.id)
-      .order("created_at", { ascending: false })
-      .limit(50);
-
-    if (error) {
-      console.error("Error fetching notifications:", error);
-      return res.status(500).json({ error: "Failed to fetch notifications" });
-    }
+      .order("created_at", "desc")
+      .limit(50)
+      .execute();
 
     res.json({ success: true, data: notifications || [] });
 
@@ -69,10 +40,6 @@ export const handleGetNotifications = async (req: Request, res: Response) => {
 
 export const handleMarkNotificationRead = async (req: Request, res: Response) => {
   try {
-    if (!supabaseAdmin) {
-      return res.json({ success: true, message: "Demo mode - notification marked as read" });
-    }
-
     const user = await getUserFromToken(req.headers.authorization || "");
     if (!user) {
       return res.status(401).json({ error: "Authentication required" });
@@ -80,16 +47,12 @@ export const handleMarkNotificationRead = async (req: Request, res: Response) =>
 
     const { notification_id } = MarkReadSchema.parse(req.body);
 
-    const { error } = await supabaseAdmin
-      .from("notifications")
-      .update({ read_at: new Date().toISOString() })
-      .eq("id", notification_id)
-      .eq("user_id", user.id);
-
-    if (error) {
-      console.error("Error marking notification read:", error);
-      return res.status(500).json({ error: "Failed to mark notification as read" });
-    }
+    await db.query(
+      `UPDATE notifications 
+       SET read_at = $1 
+       WHERE id = $2 AND user_id = $3`,
+      [new Date().toISOString(), notification_id, user.id]
+    );
 
     res.json({ success: true });
 
@@ -104,25 +67,17 @@ export const handleMarkNotificationRead = async (req: Request, res: Response) =>
 
 export const handleMarkAllNotificationsRead = async (req: Request, res: Response) => {
   try {
-    if (!supabaseAdmin) {
-      return res.json({ success: true, message: "Demo mode - all notifications marked as read" });
-    }
-
     const user = await getUserFromToken(req.headers.authorization || "");
     if (!user) {
       return res.status(401).json({ error: "Authentication required" });
     }
 
-    const { error } = await supabaseAdmin
-      .from("notifications")
-      .update({ read_at: new Date().toISOString() })
-      .eq("user_id", user.id)
-      .is("read_at", null);
-
-    if (error) {
-      console.error("Error marking all notifications read:", error);
-      return res.status(500).json({ error: "Failed to mark all notifications as read" });
-    }
+    await db.query(
+      `UPDATE notifications 
+       SET read_at = $1 
+       WHERE user_id = $2 AND read_at IS NULL`,
+      [new Date().toISOString(), user.id]
+    );
 
     res.json({ success: true });
 
@@ -134,27 +89,21 @@ export const handleMarkAllNotificationsRead = async (req: Request, res: Response
 
 export const handleGetUnreadCount = async (req: Request, res: Response) => {
   try {
-    if (!supabaseAdmin) {
-      return res.json({ success: true, data: { count: 1 } });
-    }
-
     const user = await getUserFromToken(req.headers.authorization || "");
     if (!user) {
       return res.status(401).json({ error: "Authentication required" });
     }
 
-    const { count, error } = await supabaseAdmin
-      .from("notifications")
-      .select("id", { count: "exact" })
-      .eq("user_id", user.id)
-      .is("read_at", null);
+    const result = await db.query(
+      `SELECT COUNT(*) as count 
+       FROM notifications 
+       WHERE user_id = $1 AND read_at IS NULL`,
+      [user.id]
+    );
 
-    if (error) {
-      console.error("Error fetching unread count:", error);
-      return res.status(500).json({ error: "Failed to fetch unread count" });
-    }
+    const count = parseInt(result.rows[0]?.count || "0");
 
-    res.json({ success: true, data: { count: count || 0 } });
+    res.json({ success: true, data: { count } });
 
   } catch (error) {
     console.error("Error in handleGetUnreadCount:", error);
@@ -164,10 +113,6 @@ export const handleGetUnreadCount = async (req: Request, res: Response) => {
 
 export const handleDeleteNotification = async (req: Request, res: Response) => {
   try {
-    if (!supabaseAdmin) {
-      return res.json({ success: true, message: "Demo mode - notification deleted" });
-    }
-
     const user = await getUserFromToken(req.headers.authorization || "");
     if (!user) {
       return res.status(401).json({ error: "Authentication required" });
@@ -175,16 +120,11 @@ export const handleDeleteNotification = async (req: Request, res: Response) => {
 
     const { notification_id } = req.params;
 
-    const { error } = await supabaseAdmin
-      .from("notifications")
-      .delete()
-      .eq("id", notification_id)
-      .eq("user_id", user.id);
-
-    if (error) {
-      console.error("Error deleting notification:", error);
-      return res.status(500).json({ error: "Failed to delete notification" });
-    }
+    await db.query(
+      `DELETE FROM notifications 
+       WHERE id = $1 AND user_id = $2`,
+      [notification_id, user.id]
+    );
 
     res.json({ success: true });
 
@@ -196,26 +136,13 @@ export const handleDeleteNotification = async (req: Request, res: Response) => {
 
 export const handleCreateNotification = async (req: Request, res: Response) => {
   try {
-    if (!supabaseAdmin) {
-      return res.json({ success: true, message: "Demo mode - notification created" });
-    }
-
     const { user_id, type, title, message, data } = CreateNotificationSchema.parse(req.body);
 
-    const { error } = await supabaseAdmin
-      .from("notifications")
-      .insert({
-        user_id,
-        type,
-        title,
-        message,
-        data
-      });
-
-    if (error) {
-      console.error("Error creating notification:", error);
-      return res.status(500).json({ error: "Failed to create notification" });
-    }
+    await db.query(
+      `INSERT INTO notifications (user_id, type, title, message, data, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [user_id, type, title, message, JSON.stringify(data), new Date().toISOString()]
+    );
 
     res.json({ success: true });
 
@@ -237,20 +164,11 @@ export const createNotification = async (
   data?: any
 ) => {
   try {
-    if (!supabaseAdmin) {
-      console.log("Demo mode - notification would be created:", { userId, type, title, message });
-      return;
-    }
-
-    await supabaseAdmin
-      .from("notifications")
-      .insert({
-        user_id: userId,
-        type,
-        title,
-        message,
-        data
-      });
+    await db.query(
+      `INSERT INTO notifications (user_id, type, title, message, data, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [userId, type, title, message, JSON.stringify(data), new Date().toISOString()]
+    );
   } catch (error) {
     console.error("Error creating notification:", error);
   }

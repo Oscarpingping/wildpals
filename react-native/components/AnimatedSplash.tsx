@@ -1,69 +1,74 @@
-import React from "react";
-import { StyleSheet, View, ActivityIndicator, Platform } from "react-native";
-import * as SplashScreen from "expo-splash-screen";
-import { Video, ResizeMode } from "expo-av";
-import { designTokens } from "../styles/designTokens";
+import React, { useEffect } from 'react';
+import { View, Text, StyleSheet, Animated } from 'react-native';
+import * as SplashScreen from 'expo-splash-screen';
 
 interface AnimatedSplashProps {
-  sourceUrl: string;
+  sourceUrl?: string;
   onFinish: () => void;
 }
 
 const AnimatedSplash: React.FC<AnimatedSplashProps> = ({ sourceUrl, onFinish }) => {
-  const videoRef = React.useRef<Video | null>(null);
-  const [readyForDisplay, setReadyForDisplay] = React.useState(false);
+  const fadeAnim = new Animated.Value(0);
 
-  const handleReady = React.useCallback(async () => {
-    if (!readyForDisplay) {
-      setReadyForDisplay(true);
-      try {
-        await SplashScreen.hideAsync();
-      } catch {}
-    }
-  }, [readyForDisplay]);
+  useEffect(() => {
+    // 隐藏原生启动画面
+    SplashScreen.hideAsync().catch(() => {});
+
+    // 淡入动画
+    Animated.timing(fadeAnim, {
+      toValue: 1,
+      duration: 1000,
+      useNativeDriver: true,
+    }).start();
+
+    // 2秒后完成
+    const timer = setTimeout(() => {
+      Animated.timing(fadeAnim, {
+        toValue: 0,
+        duration: 500,
+        useNativeDriver: true,
+      }).start(() => {
+        onFinish();
+      });
+    }, 2000);
+
+    return () => clearTimeout(timer);
+  }, []);
 
   return (
-    <View style={styles.container} onLayout={handleReady}>
-      {!readyForDisplay && (
-        <ActivityIndicator size="large" color="#FFFFFF" style={styles.loader} />
-      )}
-      <Video
-        ref={(ref) => (videoRef.current = ref)}
-        style={styles.video}
-        source={{ uri: sourceUrl }}
-        shouldPlay
-        isMuted
-        isLooping={false}
-        resizeMode={ResizeMode.COVER}
-        onReadyForDisplay={handleReady}
-        onPlaybackStatusUpdate={(status) => {
-          const s = status as any;
-          if (s?.didJustFinish) {
-            onFinish();
-          }
-        }}
-      />
-    </View>
+    <Animated.View style={[styles.container, { opacity: fadeAnim }]}>
+      <View style={styles.content}>
+        <View style={styles.logoContainer}>
+          <Text style={styles.logoText}>WildPals</Text>
+        </View>
+      </View>
+    </Animated.View>
   );
 };
 
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: designTokens.colors.primary,
-    alignItems: "center",
-    justifyContent: "center",
+    backgroundColor: '#1F381F',
+    justifyContent: 'center',
+    alignItems: 'center',
   },
-  video: {
-    position: "absolute",
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
+  content: {
+    justifyContent: 'center',
+    alignItems: 'center',
   },
-  loader: {
-    position: "absolute",
-    zIndex: 1,
+  logoContainer: {
+    width: 200,
+    height: 200,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 100,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  logoText: {
+    fontSize: 32,
+    fontWeight: 'bold',
+    color: '#1F381F',
   },
 });
 

@@ -1,6 +1,8 @@
 import { Request, Response } from "express";
 import { z } from "zod";
-import { supabaseAdmin, getUserFromToken } from "../lib/supabase";
+import { getUserFromToken } from "../lib/auth";
+import { from } from "../lib/db-helpers";
+import { db } from "../lib/postgres";
 import { createNotification } from "./notifications";
 
 // Follow schema for validation
@@ -14,51 +16,27 @@ export const handleGetFollowers = async (req: Request, res: Response) => {
     console.log("=== GET FOLLOWERS REQUEST ===");
     console.log("User ID:", user_id);
 
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      console.log("Supabase not configured, returning demo followers");
-      const demoFollowers = [
-        {
-          id: "demo-follow-1",
-          follower_id: "demo-user-1",
-          following_id: user_id,
-          created_at: new Date().toISOString(),
-          follower: {
-            id: "demo-user-1",
-            full_name: "Demo Follower",
-            profile_image:
-              "https://images.unsplash.com/photo-1494790108755-2616b612b786?w=100&h=100&fit=crop&crop=face",
-            university: "Demo University",
-          },
-        },
-      ];
-      return res.json(demoFollowers);
-    }
-
-    const { data: followers, error } = await supabaseAdmin
-      .from("user_followers")
-      .select(
-        `
-        *,
-        follower:profiles!follower_id(id, full_name, profile_image, university)
-      `,
-      )
-      .eq("following_id", user_id)
-      .order("created_at", { ascending: false });
-
-    if (error) {
-      console.error("Database error:", error);
-      if (error.code === "42P01") {
-        console.log("User followers table not found, returning empty array");
-        return res.json([]);
-      }
-      return res.status(500).json({ error: "Failed to fetch followers" });
-    }
+    // Get followers with user profile info using JOIN
+    const result = await db.query(
+      `SELECT 
+        uf.*,
+        json_build_object(
+          'id', u.id,
+          'full_name', u.full_name,
+          'profile_image', u.profile_image,
+          'university', u.university
+        ) as follower
+      FROM public.user_followers uf
+      JOIN auth.users u ON u.id = uf.follower_id
+      WHERE uf.following_id = $1
+      ORDER BY uf.created_at DESC`,
+      [user_id]
+    );
 
     console.log(
-      `Found ${followers?.length || 0} followers for user ${user_id}`,
+      `Found ${result.rows.length} followers for user ${user_id}`,
     );
-    res.json(followers || []);
+    res.json(result.rows || []);
   } catch (error) {
     console.error("Server error:", error);
     res.status(500).json({ error: "Failed to fetch followers" });
@@ -69,47 +47,24 @@ export const handleGetFollowing = async (req: Request, res: Response) => {
   try {
     const { user_id } = req.params;
 
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      console.log("Supabase not configured, returning demo following");
-      const demoFollowing = [
-        {
-          id: "demo-follow-2",
-          follower_id: user_id,
-          following_id: "demo-user-2",
-          created_at: new Date().toISOString(),
-          following: {
-            id: "demo-user-2",
-            full_name: "Demo Following",
-            profile_image:
-              "https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=100&h=100&fit=crop&crop=face",
-            university: "Demo University",
-          },
-        },
-      ];
-      return res.json(demoFollowing);
-    }
+    // Get following with user profile info using JOIN
+    const result = await db.query(
+      `SELECT 
+        uf.*,
+        json_build_object(
+          'id', u.id,
+          'full_name', u.full_name,
+          'profile_image', u.profile_image,
+          'university', u.university
+        ) as following
+      FROM public.user_followers uf
+      JOIN auth.users u ON u.id = uf.following_id
+      WHERE uf.follower_id = $1
+      ORDER BY uf.created_at DESC`,
+      [user_id]
+    );
 
-    const { data: following, error } = await supabaseAdmin
-      .from("user_followers")
-      .select(
-        `
-        *,
-        following:profiles!following_id(id, full_name, profile_image, university)
-      `,
-      )
-      .eq("follower_id", user_id)
-      .order("created_at", { ascending: false });
-
-    if (error) {
-      console.error("Database error:", error);
-      if (error.code === "42P01") {
-        return res.json([]);
-      }
-      return res.status(500).json({ error: "Failed to fetch following" });
-    }
-
-    res.json(following || []);
+    res.json(result.rows || []);
   } catch (error) {
     console.error("Server error:", error);
     res.status(500).json({ error: "Failed to fetch following" });
@@ -120,25 +75,6 @@ export const handleFollowUser = async (req: Request, res: Response) => {
   try {
     console.log("=== FOLLOW USER REQUEST ===");
     console.log("Request body:", req.body);
-
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      console.log("Supabase not configured, returning demo follow success");
-      const demoFollow = {
-        id: "demo-follow-" + Date.now(),
-        follower_id: "demo-user-current",
-        following_id: req.body.following_id,
-        created_at: new Date().toISOString(),
-        following: {
-          id: req.body.following_id,
-          full_name: "Demo User",
-          profile_image:
-            "https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=100&h=100&fit=crop&crop=face",
-          university: "Demo University",
-        },
-      };
-      return res.status(201).json(demoFollow);
-    }
 
     const user = await getUserFromToken(req.headers.authorization || "");
     if (!user) {
@@ -154,39 +90,34 @@ export const handleFollowUser = async (req: Request, res: Response) => {
     }
 
     // Check if already following
-    const { data: existingFollow } = await supabaseAdmin
-      .from("user_followers")
+    const { data: existingFollow } = await from("user_followers")
       .select("id")
       .eq("follower_id", user.id)
       .eq("following_id", validatedData.following_id)
-      .single();
+      .execute();
 
-    if (existingFollow) {
+    if (existingFollow && existingFollow.length > 0) {
       return res.status(400).json({ error: "Already following this user" });
     }
 
-    // Create the follow relationship with proper persistence
-    const { data: newFollow, error } = await supabaseAdmin
-      .from("user_followers")
-      .insert({
-        follower_id: user.id,
-        following_id: validatedData.following_id,
-        created_at: new Date().toISOString(),
-      })
-      .select(
-        `
-        *,
-        following:profiles!following_id(id, full_name, profile_image, university)
-      `,
-      )
-      .single();
+    // Create the follow relationship with user info
+    const result = await db.query(
+      `INSERT INTO public.user_followers (follower_id, following_id, created_at)
+       VALUES ($1, $2, $3)
+       RETURNING 
+         *,
+         (SELECT json_build_object(
+           'id', u.id,
+           'full_name', u.full_name,
+           'profile_image', u.profile_image,
+           'university', u.university
+         ) FROM auth.users u WHERE u.id = $2) as following`,
+      [user.id, validatedData.following_id, new Date().toISOString()]
+    );
 
-    if (error) {
-      console.error("Database error creating follow:", error);
-      return res.status(500).json({ error: "Failed to follow user" });
-    }
+    const newFollow = result.rows[0];
 
-    // Create notification for the followed user (if notifications system exists)
+    // Create notification for the followed user
     try {
       await createNotification(
         validatedData.following_id,
@@ -200,7 +131,6 @@ export const handleFollowUser = async (req: Request, res: Response) => {
       );
     } catch (notifError) {
       console.warn("Failed to create notification:", notifError);
-      // Continue anyway, the follow was successful
     }
 
     console.log("Follow relationship created successfully:", newFollow.id);
@@ -222,23 +152,17 @@ export const handleUnfollowUser = async (req: Request, res: Response) => {
   try {
     const { user_id } = req.params; // user to unfollow
 
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      console.log("Supabase not configured, returning demo unfollow success");
-      return res.json({ message: "Successfully unfollowed user" });
-    }
-
     const user = await getUserFromToken(req.headers.authorization || "");
 
     if (!user) {
       return res.status(401).json({ error: "Authentication required" });
     }
 
-    const { error } = await supabaseAdmin
-      .from("user_followers")
+    const { error } = await from("user_followers")
       .delete()
       .eq("follower_id", user.id)
-      .eq("following_id", user_id);
+      .eq("following_id", user_id)
+      .execute();
 
     if (error) {
       console.error("Database error:", error);
@@ -258,28 +182,17 @@ export const handleGetFollowStats = async (req: Request, res: Response) => {
     console.log("=== GET FOLLOW STATS REQUEST ===");
     console.log("User ID:", user_id);
 
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      console.log("Supabase not configured, returning demo stats");
-      return res.json({
-        followers: 125,
-        following: 87,
-      });
-    }
+    // Get follower and following counts
+    const result = await db.query(
+      `SELECT 
+        (SELECT COUNT(*) FROM public.user_followers WHERE following_id = $1) as followers,
+        (SELECT COUNT(*) FROM public.user_followers WHERE follower_id = $1) as following`,
+      [user_id]
+    );
 
-    const [followersResult, followingResult] = await Promise.all([
-      supabaseAdmin
-        .from("user_followers")
-        .select("id", { count: "exact" })
-        .eq("following_id", user_id),
-      supabaseAdmin
-        .from("user_followers")
-        .select("id", { count: "exact" })
-        .eq("follower_id", user_id),
-    ]);
-
-    const followersCount = followersResult.count || 0;
-    const followingCount = followingResult.count || 0;
+    const stats = result.rows[0];
+    const followersCount = parseInt(stats.followers) || 0;
+    const followingCount = parseInt(stats.following) || 0;
 
     console.log(
       `Follow stats for user ${user_id}: ${followersCount} followers, ${followingCount} following`,

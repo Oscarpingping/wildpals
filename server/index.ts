@@ -1,5 +1,6 @@
 import express from "express";
 import cors from "cors";
+import path from "path";
 import { createServer as createHttpServer } from "http";
 import { Server } from "socket.io";
 
@@ -18,7 +19,7 @@ import {
   handleUpdateMemberRole,
 } from "./routes/clubs";
 import healthRouter from "./routes/health";
-import { getUserFromToken } from "./lib/supabase";
+import { getUserFromToken } from "./lib/auth";
 import {
   handleGetActivities,
   handleCreateActivity,
@@ -100,6 +101,9 @@ app.use(
     allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"],
   }),
 );
+
+// Serve uploaded files statically
+app.use('/uploads', express.static(path.join(process.cwd(), 'uploads')));
 
 // Auth middleware to extract user from JWT token
 const authMiddleware = async (req: any, res: any, next: any) => {

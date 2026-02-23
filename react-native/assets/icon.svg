@@ -1,0 +1,5 @@
+<svg width="1024" height="1024" xmlns="http://www.w3.org/2000/svg">
+  <rect width="1024" height="1024" fill="#1F381F"/>
+  <circle cx="512" cy="512" r="300" fill="#10B981"/>
+  <text x="512" y="550" font-family="Arial, sans-serif" font-size="200" fill="white" text-anchor="middle" font-weight="bold">W</text>
+</svg>

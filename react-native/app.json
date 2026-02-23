@@ -4,8 +4,10 @@
     "slug": "wildpals-react-native",
     "version": "1.0.0",
     "orientation": "portrait",
+    "icon": "./assets/icon.svg",
     "userInterfaceStyle": "light",
     "splash": {
+      "image": "./assets/splash.svg",
       "backgroundColor": "#1F381F",
       "resizeMode": "contain"
     },
@@ -15,7 +17,14 @@
       "bundleIdentifier": "com.wildpals.app"
     },
     "android": {
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/icon.svg",
+        "backgroundColor": "#1F381F"
+      },
       "package": "com.wildpals.app"
+    },
+    "web": {
+      "favicon": "./assets/icon.svg"
     },
     "platforms": ["ios", "android", "web"]
   }

@@ -1,6 +1,8 @@
 import { Request, Response } from "express";
 import { z } from "zod";
-import { supabaseAdmin, getUserFromToken } from "../lib/supabase";
+import { getUserFromToken } from "../lib/auth";
+import { from } from "../lib/db-helpers";
+import { db } from "../lib/postgres";
 
 // Onboarding profile schema that matches the frontend OnboardingContext
 const OnboardingProfileSchema = z.object({
@@ -54,63 +56,6 @@ export const handleCreateProfileFromOnboarding = async (req: Request, res: Respo
     console.log("=== CREATE PROFILE FROM ONBOARDING ===");
     console.log("Request body:", JSON.stringify(req.body, null, 2));
     console.log("Authorization header:", req.headers.authorization);
-
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      console.log("Supabase not configured, returning demo response");
-      
-      // Map onboarding data to profile format for demo
-      const onboardingData = req.body;
-      const age = onboardingData.birthday ? calculateAge(onboardingData.birthday) : null;
-      const demoProfile = {
-        id: "demo-user-onboarded",
-        email: onboardingData.email || "demo@example.com",
-        full_name: onboardingData.full_name || onboardingData.name || "Demo User",
-        bio: onboardingData.bio || createBioFromOnboarding(onboardingData),
-        profile_image: null,
-        university: !onboardingData.hideUniversity ? onboardingData.university : null,
-        // Extended fields (may not exist in all setups)
-        phone: null,
-        gender: onboardingData.gender || null,
-        age: age,
-        date_of_birth: onboardingData.birthday || null,
-        nationality: onboardingData.country || null,
-        institution: !onboardingData.hideUniversity ? onboardingData.university : null,
-        occupation: onboardingData.profession || null,
-        location: onboardingData.location || onboardingData.country || null,
-        visibility_settings: {
-          institution: !onboardingData.hideUniversity,
-          profile_image: true,
-          full_name: true,
-          bio: true,
-          email: false,
-          phone: true,
-          gender: true,
-          age: true,
-          date_of_birth: false,
-          nationality: true,
-          occupation: true,
-          location: true,
-          sports: true,
-          achievements: true,
-          activities: true,
-          reviews: true,
-          followers: true,
-          following: true,
-        },
-        sports: mapOnboardingSportsToProfile(onboardingData),
-        achievements: [],
-        languages: onboardingData.languages || [],
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-
-      return res.json({
-        success: true,
-        message: "Demo profile created from onboarding data",
-        profile: demoProfile,
-      });
-    }
 
     // Get user from token
     const user = await getUserFromToken(req.headers.authorization || "");
@@ -179,36 +124,48 @@ export const handleCreateProfileFromOnboarding = async (req: Request, res: Respo
     let profile;
     let finalProfileData = { ...profileData, ...extendedData };
 
-    const { data: extendedProfile, error: extendedError } = await supabaseAdmin
-      .from("profiles")
-      .upsert(finalProfileData)
-      .select("*")
-      .single();
+    // Use raw SQL for upsert
+    try {
+      const columns = Object.keys(finalProfileData);
+      const values = Object.values(finalProfileData);
+      const placeholders = values.map((_, i) => `$${i + 1}`).join(', ');
+      const updateSet = columns
+        .filter(col => col !== 'id')
+        .map(col => `${col} = EXCLUDED.${col}`)
+        .join(', ');
 
-    if (extendedError) {
-      console.log("Extended profile creation failed, trying core fields only:", extendedError.message);
+      const result = await db.query(
+        `INSERT INTO public.profiles (${columns.join(', ')})
+         VALUES (${placeholders})
+         ON CONFLICT (id) DO UPDATE SET ${updateSet}
+         RETURNING *`,
+        values
+      );
+
+      profile = result.rows[0];
+      console.log("Successfully created profile with extended fields");
+    } catch (extendedError) {
+      console.log("Extended profile creation failed, trying core fields only:", extendedError);
 
       // Fall back to core fields only
-      const { data: coreProfile, error: coreError } = await supabaseAdmin
-        .from("profiles")
-        .upsert(profileData)
-        .select("*")
-        .single();
+      const coreColumns = Object.keys(profileData);
+      const coreValues = Object.values(profileData);
+      const corePlaceholders = coreValues.map((_, i) => `$${i + 1}`).join(', ');
+      const coreUpdateSet = coreColumns
+        .filter(col => col !== 'id')
+        .map(col => `${col} = EXCLUDED.${col}`)
+        .join(', ');
 
-      if (coreError) {
-        console.error("Core profile creation also failed:", coreError);
-        return res.status(500).json({
-          success: false,
-          error: "Failed to create profile from onboarding data",
-          details: coreError.message,
-        });
-      }
+      const coreResult = await db.query(
+        `INSERT INTO public.profiles (${coreColumns.join(', ')})
+         VALUES (${corePlaceholders})
+         ON CONFLICT (id) DO UPDATE SET ${coreUpdateSet}
+         RETURNING *`,
+        coreValues
+      );
 
-      profile = coreProfile;
+      profile = coreResult.rows[0];
       console.log("Successfully created profile with core fields only");
-    } else {
-      profile = extendedProfile;
-      console.log("Successfully created profile with extended fields");
     }
 
     console.log("Profile created successfully:", profile);
@@ -378,22 +335,17 @@ async function createSportsProfiles(userId: string, data: any) {
 
     if (sportsData.length > 0) {
       // First delete existing sports for this user
-      await supabaseAdmin
-        .from("profile_sports")
+      await from("profile_sports")
         .delete()
-        .eq("profile_id", userId);
+        .eq("profile_id", userId)
+        .execute();
 
       // Insert new sports data
-      const { error: sportsError } = await supabaseAdmin
-        .from("profile_sports")
-        .insert(sportsData);
+      await from("profile_sports")
+        .insert(sportsData)
+        .execute();
 
-      if (sportsError) {
-        console.error("Sports data creation error:", sportsError);
-        // Don't fail the whole operation, just log the error
-      } else {
-        console.log("Sports profiles created successfully");
-      }
+      console.log("Sports profiles created successfully");
     }
   } catch (error) {
     console.error("Error creating sports profiles:", error);
@@ -405,61 +357,6 @@ export const handleUpdateProfileFromOnboarding = async (req: Request, res: Respo
   try {
     console.log("=== UPDATE PROFILE FROM ONBOARDING ===");
     console.log("Request body:", JSON.stringify(req.body, null, 2));
-
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      console.log("Supabase not configured, returning demo response");
-      
-      const onboardingData = req.body;
-      const age = onboardingData.birthday ? calculateAge(onboardingData.birthday) : null;
-      const updatedProfile = {
-        id: "demo-user-updated",
-        email: onboardingData.email || "demo@example.com",
-        full_name: onboardingData.full_name || onboardingData.name || "Demo User",
-        bio: onboardingData.bio || createBioFromOnboarding(onboardingData),
-        profile_image: null,
-        university: !onboardingData.hideUniversity ? onboardingData.university : null,
-        // Extended fields
-        phone: null,
-        gender: onboardingData.gender || null,
-        age: age,
-        date_of_birth: onboardingData.birthday || null,
-        nationality: onboardingData.country || null,
-        institution: !onboardingData.hideUniversity ? onboardingData.university : null,
-        occupation: onboardingData.profession || null,
-        location: onboardingData.location || onboardingData.country || null,
-        visibility_settings: {
-          institution: !onboardingData.hideUniversity,
-          profile_image: true,
-          full_name: true,
-          bio: true,
-          email: false,
-          phone: true,
-          gender: true,
-          age: true,
-          date_of_birth: false,
-          nationality: true,
-          occupation: true,
-          location: true,
-          sports: true,
-          achievements: true,
-          activities: true,
-          reviews: true,
-          followers: true,
-          following: true,
-        },
-        sports: mapOnboardingSportsToProfile(onboardingData),
-        achievements: [],
-        languages: onboardingData.languages || [],
-        updated_at: new Date().toISOString(),
-      };
-
-      return res.json({
-        success: true,
-        message: "Demo profile updated from onboarding data",
-        profile: updatedProfile,
-      });
-    }
 
     // Get user from token
     const user = await getUserFromToken(req.headers.authorization || "");

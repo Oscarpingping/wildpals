@@ -1,6 +1,8 @@
 import { Request, Response } from "express";
 import { z } from "zod";
-import { supabaseAdmin } from "../lib/supabase";
+import { hashPassword, verifyPassword, generateToken } from "../lib/auth";
+import { from } from "../lib/db-helpers";
+import { db } from "../lib/postgres";
 
 const UserRegistrationSchema = z.object({
   email: z.string().email("Invalid email format"),
@@ -20,85 +22,70 @@ export const handleUserRegistration = async (req: Request, res: Response) => {
     console.log("=== USER REGISTRATION REQUEST ===");
     console.log("Request body:", JSON.stringify(req.body, null, 2));
 
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      console.log("Supabase not configured, returning demo response");
-
-      // Return demo success for development
-      const demoUser = {
-        id: `demo-user-${Date.now()}`,
-        email: req.body.email,
-        full_name: req.body.full_name,
-        university: req.body.university || null,
-        bio: req.body.bio || null,
-        profile_image: null,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-
-      return res.status(201).json({
-        success: true,
-        message: "Demo account created successfully",
-        user: demoUser,
-        profile: demoUser,
-      });
-    }
-
     // Validate request data
     const validatedData = UserRegistrationSchema.parse(req.body);
     console.log("Validated data:", validatedData);
 
-    // Create user in Supabase Auth
-    const { data: authData, error: authError } =
-      await supabaseAdmin.auth.admin.createUser({
-        email: validatedData.email,
-        password: validatedData.password,
-        email_confirm: true, // Auto-confirm email in development
-        user_metadata: {
-          full_name: validatedData.full_name,
-        },
+    // Check if user already exists
+    const { data: existingUser } = await from("auth.users")
+      .select("id")
+      .eq("email", validatedData.email)
+      .execute();
+
+    if (existingUser && existingUser.length > 0) {
+      return res.status(400).json({
+        success: false,
+        error: "User with this email already exists",
       });
+    }
+
+    // Hash password
+    const hashedPassword = await hashPassword(validatedData.password);
+
+    // Create user in auth.users table
+    const userId = crypto.randomUUID();
+    const { error: authError } = await from("auth.users")
+      .insert({
+        id: userId,
+        email: validatedData.email,
+        encrypted_password: hashedPassword,
+        email_confirmed_at: new Date().toISOString(), // Auto-confirm in development
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      })
+      .execute();
 
     if (authError) {
       console.error("Auth creation error:", authError);
       return res.status(400).json({
         success: false,
-        error: authError.message,
+        error: "Failed to create user account",
         details: authError,
       });
     }
 
-    if (!authData.user) {
-      return res.status(400).json({
-        success: false,
-        error: "Failed to create user account",
-      });
-    }
-
-    console.log("User created successfully:", authData.user.id);
+    console.log("User created successfully:", userId);
 
     // Create profile in profiles table
-    const profileData = {
-      id: authData.user.id,
-      email: validatedData.email,
-      full_name: validatedData.full_name,
-      university: validatedData.university || null,
-      bio: validatedData.bio || null,
-      profile_image: null,
-    };
-
-    const { data: profile, error: profileError } = await supabaseAdmin
-      .from("profiles")
-      .insert(profileData)
-      .select("*")
-      .single();
+    const { data: profile, error: profileError } = await from("profiles")
+      .insert({
+        id: userId,
+        email: validatedData.email,
+        full_name: validatedData.full_name,
+        university: validatedData.university || null,
+        bio: validatedData.bio || null,
+        profile_image: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      })
+      .execute();
 
     if (profileError) {
       console.error("Profile creation error:", profileError);
 
       // Try to clean up the auth user if profile creation failed
       try {
-        await supabaseAdmin.auth.admin.deleteUser(authData.user.id);
+        await from("auth.users").delete().eq("id", userId).execute();
       } catch (cleanupError) {
         console.error(
           "Failed to cleanup auth user after profile error:",
@@ -115,16 +102,23 @@ export const handleUserRegistration = async (req: Request, res: Response) => {
 
     console.log("Profile created successfully:", profile);
 
+    // Generate JWT token
+    const token = generateToken({ id: userId, email: validatedData.email });
+
     // Return success response
     res.status(201).json({
       success: true,
       message: "Account created successfully",
       user: {
-        id: authData.user.id,
-        email: authData.user.email,
-        created_at: authData.user.created_at,
+        id: userId,
+        email: validatedData.email,
+        created_at: new Date().toISOString(),
       },
-      profile: profile,
+      profile: profile && profile.length > 0 ? profile[0] : null,
+      session: {
+        access_token: token,
+        user: { id: userId, email: validatedData.email },
+      },
     });
   } catch (error) {
     console.error("Registration error:", error);
@@ -150,70 +144,49 @@ export const handleUserLogin = async (req: Request, res: Response) => {
     console.log("=== USER LOGIN REQUEST ===");
     console.log("Request body email:", req.body.email);
 
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      console.log("Supabase not configured, returning demo response");
-
-      // Return demo success for development
-      const demoUser = {
-        id: "demo-user-signed-in",
-        email: req.body.email,
-        full_name: "Demo User",
-        university: "Demo University",
-        bio: "Demo user profile",
-        profile_image: null,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-
-      return res.json({
-        success: true,
-        message: "Demo login successful",
-        user: demoUser,
-        profile: demoUser,
-        session: {
-          access_token: "demo-token",
-          user: demoUser,
-        },
-      });
-    }
-
     // Validate request data
     const validatedData = UserLoginSchema.parse(req.body);
     console.log("Login attempt for:", validatedData.email);
 
-    // Authenticate user
-    const { data: authData, error: authError } =
-      await supabaseAdmin.auth.signInWithPassword({
-        email: validatedData.email,
-        password: validatedData.password,
-      });
+    // Find user by email
+    const { data: authUser, error: authError } = await from("auth.users")
+      .select("id, email, encrypted_password, created_at")
+      .eq("email", validatedData.email)
+      .execute();
 
-    if (authError) {
-      console.error("Login error:", authError);
-      return res.status(401).json({
-        success: false,
-        error: authError.message,
-      });
-    }
-
-    if (!authData.user) {
+    if (authError || !authUser || authUser.length === 0) {
+      console.error("User not found:", validatedData.email);
       return res.status(401).json({
         success: false,
         error: "Invalid login credentials",
       });
     }
 
-    console.log("Login successful for user:", authData.user.id);
+    const user = authUser[0];
+
+    // Verify password
+    const isValidPassword = await verifyPassword(
+      validatedData.password,
+      user.encrypted_password
+    );
+
+    if (!isValidPassword) {
+      console.error("Invalid password for user:", validatedData.email);
+      return res.status(401).json({
+        success: false,
+        error: "Invalid login credentials",
+      });
+    }
+
+    console.log("Login successful for user:", user.id);
 
     // Fetch user profile
-    const { data: profile, error: profileError } = await supabaseAdmin
-      .from("profiles")
+    const { data: profile, error: profileError } = await from("profiles")
       .select("*")
-      .eq("id", authData.user.id)
-      .single();
+      .eq("id", user.id)
+      .execute();
 
-    if (profileError) {
+    if (profileError || !profile || profile.length === 0) {
       console.error("Profile fetch error:", profileError);
       return res.status(500).json({
         success: false,
@@ -221,17 +194,23 @@ export const handleUserLogin = async (req: Request, res: Response) => {
       });
     }
 
+    // Generate JWT token
+    const token = generateToken({ id: user.id, email: user.email });
+
     // Return success response with user and profile data
     res.json({
       success: true,
       message: "Login successful",
       user: {
-        id: authData.user.id,
-        email: authData.user.email,
-        created_at: authData.user.created_at,
+        id: user.id,
+        email: user.email,
+        created_at: user.created_at,
       },
-      profile: profile,
-      session: authData.session,
+      profile: profile[0],
+      session: {
+        access_token: token,
+        user: { id: user.id, email: user.email },
+      },
     });
   } catch (error) {
     console.error("Login error:", error);
@@ -268,33 +247,13 @@ export const handleGetUserProfile = async (req: Request, res: Response) => {
 
     console.log("Fetching profile for user:", userId);
 
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      const demoProfile = {
-        id: userId,
-        email: "demo@example.com",
-        full_name: "Demo User",
-        university: "Demo University",
-        bio: "Demo user profile",
-        profile_image: null,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-
-      return res.json({
-        success: true,
-        profile: demoProfile,
-      });
-    }
-
     // Fetch user profile from database
-    const { data: profile, error: profileError } = await supabaseAdmin
-      .from("profiles")
+    const { data: profile, error: profileError } = await from("profiles")
       .select("*")
       .eq("id", userId)
-      .single();
+      .execute();
 
-    if (profileError) {
+    if (profileError || !profile || profile.length === 0) {
       console.error("Profile fetch error:", profileError);
       return res.status(404).json({
         success: false,
@@ -304,7 +263,7 @@ export const handleGetUserProfile = async (req: Request, res: Response) => {
 
     res.json({
       success: true,
-      profile: profile,
+      profile: profile[0],
     });
   } catch (error) {
     console.error("Get profile error:", error);
@@ -332,31 +291,15 @@ export const handleUpdateUserProfile = async (req: Request, res: Response) => {
 
     console.log("Updating profile for user:", userId);
 
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      const updatedProfile = {
-        id: userId,
-        email: req.body.email || "demo@example.com",
-        full_name: req.body.full_name || "Demo User",
-        university: req.body.university || "Demo University",
-        bio: req.body.bio || "Demo user profile",
-        profile_image: req.body.profile_image || null,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-
-      return res.json({
-        success: true,
-        message: "Demo profile updated",
-        profile: updatedProfile,
-      });
-    }
-
     // Filter valid profile fields
     const allowedFields = ["full_name", "university", "bio", "profile_image"];
-    const updateData = Object.fromEntries(
-      Object.entries(req.body).filter(([key]) => allowedFields.includes(key)),
-    );
+    const updateData: any = {};
+    
+    for (const [key, value] of Object.entries(req.body)) {
+      if (allowedFields.includes(key)) {
+        updateData[key] = value;
+      }
+    }
 
     // Add updated timestamp
     updateData.updated_at = new Date().toISOString();
@@ -364,12 +307,10 @@ export const handleUpdateUserProfile = async (req: Request, res: Response) => {
     console.log("Update data:", updateData);
 
     // Update profile in database
-    const { data: updatedProfile, error: updateError } = await supabaseAdmin
-      .from("profiles")
+    const { data: updatedProfile, error: updateError } = await from("profiles")
       .update(updateData)
       .eq("id", userId)
-      .select("*")
-      .single();
+      .execute();
 
     if (updateError) {
       console.error("Profile update error:", updateError);
@@ -380,10 +321,16 @@ export const handleUpdateUserProfile = async (req: Request, res: Response) => {
       });
     }
 
+    // Fetch updated profile
+    const { data: profile } = await from("profiles")
+      .select("*")
+      .eq("id", userId)
+      .execute();
+
     res.json({
       success: true,
       message: "Profile updated successfully",
-      profile: updatedProfile,
+      profile: profile && profile.length > 0 ? profile[0] : null,
     });
   } catch (error) {
     console.error("Update profile error:", error);
@@ -399,48 +346,10 @@ export const handleGetUsers = async (req: Request, res: Response) => {
   try {
     console.log("=== GET USERS REQUEST ===");
 
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      console.log("Supabase not configured, returning demo response");
-
-      const demoUsers = [
-        {
-          id: "demo-user-1",
-          email: "user1@example.com",
-          full_name: "Alice Johnson",
-          university: "University College London",
-          bio: "Outdoor enthusiast and climbing instructor",
-          profile_image:
-            "https://images.unsplash.com/photo-1494790108755-2616b612b786?w=200&h=200&fit=crop&crop=face",
-          created_at: new Date().toISOString(),
-        },
-        {
-          id: "demo-user-2",
-          email: "user2@example.com",
-          full_name: "Ben Smith",
-          university: "Imperial College London",
-          bio: "Cycling enthusiast and weekend warrior",
-          profile_image:
-            "https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=200&h=200&fit=crop&crop=face",
-          created_at: new Date().toISOString(),
-        },
-      ];
-
-      return res.json({
-        success: true,
-        users: demoUsers,
-        total: demoUsers.length,
-      });
-    }
-
     // Fetch users from database
-    const { data: users, error: usersError } = await supabaseAdmin
-      .from("profiles")
-      .select(
-        "id, email, full_name, university, bio, profile_image, created_at",
-      )
-      .order("created_at", { ascending: false })
-      .limit(50);
+    const { data: users, error: usersError } = await from("profiles")
+      .select("id, email, full_name, university, bio, profile_image, created_at")
+      .execute();
 
     if (usersError) {
       console.error("Users fetch error:", usersError);
@@ -450,10 +359,15 @@ export const handleGetUsers = async (req: Request, res: Response) => {
       });
     }
 
+    // Apply ordering and limit
+    const sortedUsers = (users || [])
+      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+      .slice(0, 50);
+
     res.json({
       success: true,
-      users: users || [],
-      total: users?.length || 0,
+      users: sortedUsers,
+      total: sortedUsers.length,
     });
   } catch (error) {
     console.error("Get users error:", error);
@@ -550,59 +464,28 @@ export const handleGetUserClubs = async (req: Request, res: Response) => {
 
     console.log("Fetching clubs for user:", userId);
 
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      console.log("Supabase not configured, returning demo response");
-
-      const demoClubs = [
-        {
-          id: "demo-club-1",
-          name: "Westway Climbing Centre",
-          description: "London's premier indoor climbing centre",
-          type: "climbing",
-          location: "London, UK",
-          memberCount: 1250,
-          role: "member",
-          joinedAt: new Date().toISOString(),
-        },
-        {
-          id: "demo-club-2",
-          name: "Richmond Running Club",
-          description: "Running club for all levels in Richmond",
-          type: "running",
-          location: "Richmond, London",
-          memberCount: 450,
-          role: "member",
-          joinedAt: new Date().toISOString(),
-        },
-      ];
-
-      return res.json({
-        success: true,
-        clubs: demoClubs,
-        total: demoClubs.length,
-      });
-    }
-
-    // In a real implementation, this would fetch from a club_members table
-    // For now, return demo data
-    const demoClubs = [
-      {
-        id: "club-1",
-        name: "Demo Club 1",
-        description: "A demo club for testing",
-        type: "general",
-        location: "London, UK",
-        memberCount: 25,
-        role: "member",
-        joinedAt: new Date().toISOString(),
-      },
-    ];
+    // Use raw SQL for JOIN query
+    const result = await db.query(
+      `SELECT 
+        c.id,
+        c.name,
+        c.description,
+        c.type,
+        c.location,
+        c.member_count as "memberCount",
+        cm.role,
+        cm.requested_at as "joinedAt"
+      FROM club_memberships cm
+      JOIN clubs c ON cm.club_id = c.id
+      WHERE cm.user_id = $1 AND cm.status = 'approved'
+      ORDER BY cm.requested_at DESC`,
+      [userId]
+    );
 
     res.json({
       success: true,
-      clubs: demoClubs,
-      total: demoClubs.length,
+      clubs: result.rows || [],
+      total: result.rows?.length || 0,
     });
   } catch (error) {
     console.error("Get user clubs error:", error);
@@ -652,47 +535,43 @@ export const handleGetUserActivityHistory = async (
       include_reviews,
     });
 
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      const demoActivities = [
-        {
-          id: "demo-activity-1",
-          title: "Advanced Technique Workshop",
-          activity_type: "climbing",
-          date: "2025-01-15",
-          location: "Training Academy",
-          organizer_id: "demo-organizer-1",
-          organizer_name: "Training Academy",
-          participant_count: 8,
-          status: "completed",
-          average_rating: 5.0,
-          total_reviews: 1,
-        },
-        {
-          id: "demo-activity-2",
-          title: "Morning Cycle Ride",
-          activity_type: "cycling",
-          date: "2025-01-10",
-          location: "Richmond Park",
-          organizer_id: "demo-user-current",
-          organizer_name: "You",
-          participant_count: 12,
-          status: "completed",
-          average_rating: 4.8,
-          total_reviews: 5,
-        },
-      ];
+    const userId = user_id || (req as any).user?.id;
 
-      return res.json({
-        success: true,
-        data: demoActivities,
+    if (!userId) {
+      return res.status(400).json({
+        success: false,
+        error: "User ID is required",
       });
     }
 
-    // In real implementation, would query activity_participants table
-    return res.json({
+    // Use raw SQL for complex JOIN query
+    const result = await db.query(
+      `SELECT 
+        a.id,
+        a.title,
+        a.activity_type,
+        a.date_time as date,
+        a.location,
+        a.organizer_id,
+        p.full_name as organizer_name,
+        (SELECT COUNT(*) FROM activity_participants WHERE activity_id = a.id AND status = 'joined') as participant_count,
+        ap.status,
+        COALESCE(AVG(ar.rating), 0) as average_rating,
+        COUNT(ar.id) as total_reviews
+      FROM activity_participants ap
+      JOIN activities a ON ap.activity_id = a.id
+      JOIN profiles p ON a.organizer_id = p.id
+      LEFT JOIN activity_reviews ar ON a.id = ar.activity_id
+      WHERE ap.user_id = $1 AND ap.status = $2
+      GROUP BY a.id, a.title, a.activity_type, a.date_time, a.location, a.organizer_id, p.full_name, ap.status
+      ORDER BY a.date_time DESC
+      LIMIT $3 OFFSET $4`,
+      [userId, status, Number(limit), Number(offset)]
+    );
+
+    res.json({
       success: true,
-      data: [],
+      data: result.rows || [],
     });
   } catch (error) {
     console.error("Get user activity history error:", error);
@@ -710,30 +589,40 @@ export const handleGetActivitiesNeedingReview = async (
   try {
     console.log("=== GET ACTIVITIES NEEDING REVIEW ===");
 
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      const demoActivities = [
-        {
-          id: "demo-review-needed-1",
-          title: "Past Climbing Session",
-          activity_type: "climbing",
-          date: "2025-01-05",
-          location: "Westway Climbing Centre",
-          organizer_id: "demo-organizer-1",
-          organizer_name: "Holly Smith",
-        },
-      ];
+    const userId = (req as any).user?.id;
 
-      return res.json({
-        success: true,
-        data: demoActivities,
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        error: "Authentication required",
       });
     }
 
-    // In real implementation, would query for past activities without reviews
-    return res.json({
+    // Find completed activities that user participated in but hasn't reviewed
+    const result = await db.query(
+      `SELECT 
+        a.id,
+        a.title,
+        a.activity_type,
+        a.date_time as date,
+        a.location,
+        a.organizer_id,
+        p.full_name as organizer_name
+      FROM activity_participants ap
+      JOIN activities a ON ap.activity_id = a.id
+      JOIN profiles p ON a.organizer_id = p.id
+      LEFT JOIN activity_reviews ar ON a.id = ar.activity_id AND ar.reviewer_id = $1
+      WHERE ap.user_id = $1 
+        AND ap.status = 'completed'
+        AND a.date_time < NOW()
+        AND ar.id IS NULL
+      ORDER BY a.date_time DESC`,
+      [userId]
+    );
+
+    res.json({
       success: true,
-      data: [],
+      data: result.rows || [],
     });
   } catch (error) {
     console.error("Get activities needing review error:", error);
@@ -749,54 +638,19 @@ export const handleProfileOnboarding = async (req: Request, res: Response) => {
     console.log("=== PROFILE ONBOARDING REQUEST ===");
     console.log("Request body:", JSON.stringify(req.body, null, 2));
 
-    const userId = req.user?.id;
+    const userId = (req as any).user?.id;
 
-    console.log("Supabase admin configured:", !!supabaseAdmin);
-    console.log("User ID from request:", userId);
-
-    // Check authentication requirements based on Supabase configuration
-    if (!supabaseAdmin) {
-      // Demo mode - no authentication required
-      console.log("Running in demo mode - no authentication required");
-    } else if (!userId) {
-      // If no authenticated user, proceed with demo onboarding flow
-      console.warn("No user ID in request; proceeding with demo onboarding handler");
-    } else {
-      console.log("Creating/updating profile from onboarding for user:", userId);
-    }
-
-    // If Supabase isn't configured OR userId is missing, fall back to demo response
-    if (!supabaseAdmin || !userId) {
-      const demoUserId = userId || `demo-user-${Date.now()}`;
-      const profileData = {
-        id: demoUserId,
-        email: req.body.email || "demo@example.com",
-        full_name: req.body.full_name || req.body.name || "Demo User",
-        university: req.body.university || null,
-        bio: req.body.bio || null,
-        birthday: req.body.birthday || null,
-        gender: req.body.gender || null,
-        sports: req.body.sports || [],
-        languages: req.body.languages || [],
-        country: req.body.country || null,
-        profession: req.body.profession || null,
-        location: req.body.location || null,
-        gear: req.body.gear || [],
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-
-      console.log("Demo profile onboarding successful:", profileData);
-
-      return res.json({
-        success: true,
-        message: "Demo profile created/updated from onboarding",
-        profile: profileData,
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        error: "Authentication required",
       });
     }
 
-    // Prepare extended profile data
-    const profileData = {
+    console.log("Creating/updating profile from onboarding for user:", userId);
+
+    // Prepare profile data
+    const profileData: any = {
       full_name: req.body.full_name || req.body.name,
       email: req.body.email,
       university: req.body.university || null,
@@ -804,36 +658,40 @@ export const handleProfileOnboarding = async (req: Request, res: Response) => {
       updated_at: new Date().toISOString(),
     };
 
-    // Update profile in database
-    const { data: updatedProfile, error: updateError } = await supabaseAdmin
-      .from("profiles")
-      .upsert(
-        {
-          id: userId,
-          ...profileData,
-        },
-        {
-          onConflict: "id",
-        },
-      )
-      .select("*")
-      .single();
+    // Use UPSERT with raw SQL
+    const result = await db.query(
+      `INSERT INTO profiles (id, email, full_name, university, bio, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
+       ON CONFLICT (id) 
+       DO UPDATE SET 
+         full_name = EXCLUDED.full_name,
+         email = EXCLUDED.email,
+         university = EXCLUDED.university,
+         bio = EXCLUDED.bio,
+         updated_at = NOW()
+       RETURNING *`,
+      [
+        userId,
+        profileData.email,
+        profileData.full_name,
+        profileData.university,
+        profileData.bio,
+      ]
+    );
 
-    if (updateError) {
-      console.error("Profile onboarding error:", updateError);
+    if (!result.rows || result.rows.length === 0) {
       return res.status(500).json({
         success: false,
         error: "Failed to create/update profile",
-        details: updateError,
       });
     }
 
-    console.log("Profile onboarding successful:", updatedProfile);
+    console.log("Profile onboarding successful:", result.rows[0]);
 
     res.json({
       success: true,
       message: "Profile created/updated successfully",
-      profile: updatedProfile,
+      profile: result.rows[0],
     });
   } catch (error) {
     console.error("Profile onboarding error:", error);

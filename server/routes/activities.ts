@@ -1,32 +1,18 @@
 import { Request, Response } from "express";
 import { z } from "zod";
-import { supabaseAdmin, getUserFromToken, Database } from "../lib/supabase";
+import { getUserFromToken } from "../lib/auth";
+import { from } from "../lib/db-helpers";
+import { db } from "../lib/postgres";
 import { createNotification } from "./notifications";
 
-// Helper function to get authenticated user (with demo fallback)
+// Helper function to get authenticated user
 async function getAuthenticatedUser(req: Request) {
   const authHeader = req.headers.authorization;
   if (!authHeader) {
-    // In development without Supabase, return a demo user
-    if (process.env.NODE_ENV !== "production") {
-      return {
-        id: "demo-user-id",
-        email: "demo@example.com",
-      };
-    }
     return null;
   }
 
-  const user = await getUserFromToken(authHeader);
-  if (!user && process.env.NODE_ENV !== "production") {
-    // Fallback to demo user in development
-    return {
-      id: "demo-user-id",
-      email: "demo@example.com",
-    };
-  }
-
-  return user;
+  return await getUserFromToken(authHeader);
 }
 
 // Join request schema
@@ -99,77 +85,29 @@ export const handleGetActivityParticipants = async (
   try {
     const { id: activityId } = req.params;
 
-    // Demo mode - return mock participants if no database
-    if (!supabaseAdmin) {
-      const demoParticipants = [
-        {
-          id: "demo-participant-1",
-          activity_id: activityId,
-          user_id: "demo-user-1",
-          status: "joined",
-          joined_at: new Date().toISOString(),
-          user: {
-            id: "demo-user-1",
-            full_name: "Sarah Johnson",
-            profile_image:
-              "https://images.unsplash.com/photo-1494790108755-2616b612b786?w=100&h=100&fit=crop&crop=face",
-          },
-        },
-        {
-          id: "demo-participant-2",
-          activity_id: activityId,
-          user_id: "demo-user-2",
-          status: "joined",
-          joined_at: new Date(Date.now() - 86400000).toISOString(),
-          user: {
-            id: "demo-user-2",
-            full_name: "Mike Chen",
-            profile_image:
-              "https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=100&h=100&fit=crop&crop=face",
-          },
-        },
-      ];
-
-      return res.json({
-        success: true,
-        data: demoParticipants,
-      });
-    }
-
-    const { data: participants, error } = await supabaseAdmin
-      .from("activity_participants")
-      .select(
-        `
-        *,
-        user:profiles!user_id (
-          id,
-          full_name,
-          profile_image
-        )
-      `,
-      )
-      .eq("activity_id", activityId)
-      .eq("status", "joined")
-      .order("joined_at", { ascending: true });
-
-    if (error) {
-      console.error("Database error:", error);
-      if (error.code === "42P01") {
-        // Table doesn't exist - return demo data
-        return res.json({
-          success: true,
-          data: [],
-        });
-      }
-      return res.status(500).json({
-        success: false,
-        error: "Failed to fetch activity participants",
-      });
-    }
+    // Use raw SQL for JOIN query
+    const result = await db.query(
+      `SELECT 
+        ap.id,
+        ap.activity_id,
+        ap.user_id,
+        ap.status,
+        ap.joined_at,
+        json_build_object(
+          'id', p.id,
+          'full_name', p.full_name,
+          'profile_image', p.profile_image
+        ) as user
+      FROM activity_participants ap
+      JOIN profiles p ON ap.user_id = p.id
+      WHERE ap.activity_id = $1 AND ap.status = 'joined'
+      ORDER BY ap.joined_at ASC`,
+      [activityId]
+    );
 
     res.json({
       success: true,
-      data: participants || [],
+      data: result.rows || [],
     });
   } catch (error) {
     console.error("Server error:", error);
@@ -184,181 +122,101 @@ export const handleGetActivities = async (req: Request, res: Response) => {
   try {
     const filters = ListActivitiesSchema.parse(req.query);
 
-    // Demo mode - return mock data if no database
-    if (!supabaseAdmin) {
-      const demoActivities = [
-        {
-          id: "demo-activity-1",
-          title: "Morning Richmond Park Cycle",
-          description:
-            "Join us for a scenic morning ride through Richmond Park!",
-          activity_type: "cycling",
-          organizer_id: "demo-user-1",
-          club_id: null,
-          date_time: new Date(Date.now() + 86400000).toISOString(), // Tomorrow
-          location: "Richmond Park, London",
-          coordinates: { lat: 51.4513, lng: -0.2719 },
-          max_participants: 15,
-          current_participants: 8,
-          difficulty_level: "intermediate",
-          activity_image:
-            "https://images.unsplash.com/photo-1558618047-3c8c76ca7f09?w=600&h=400&fit=crop",
-          status: "upcoming",
-          price_per_person: 0,
-          created_at: new Date().toISOString(),
-          organizer: {
-            id: "demo-user-1",
-            full_name: "Sarah Johnson",
-            profile_image:
-              "https://images.unsplash.com/photo-1494790108755-2616b612b77c?w=40&h=40&fit=crop&crop=face",
-          },
-        },
-        {
-          id: "demo-activity-2",
-          title: "Beginner Rock Climbing",
-          description:
-            "Perfect for newcomers to climbing. All equipment provided!",
-          activity_type: "climbing",
-          organizer_id: "demo-user-2",
-          club_id: "westway",
-          date_time: new Date(Date.now() + 172800000).toISOString(), // Day after tomorrow
-          location: "Westway Climbing Centre, London",
-          coordinates: { lat: 51.52, lng: -0.2367 },
-          max_participants: 8,
-          current_participants: 5,
-          difficulty_level: "beginner",
-          activity_image:
-            "https://images.unsplash.com/photo-1522163182402-834f871fd851?w=600&h=400&fit=crop",
-          status: "upcoming",
-          price_per_person: 15.0,
-          created_at: new Date().toISOString(),
-          organizer: {
-            id: "demo-user-2",
-            full_name: "Mike Chen",
-            profile_image:
-              "https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=40&h=40&fit=crop&crop=face",
-          },
-        },
-      ];
+    // Build WHERE conditions
+    const conditions: string[] = [];
+    const params: any[] = [];
+    let paramIndex = 1;
 
-      return res.json({
-        success: true,
-        data: demoActivities,
-        pagination: {
-          total: demoActivities.length,
-          limit: filters.limit || 20,
-          offset: filters.offset || 0,
-        },
-      });
+    // Default to showing only upcoming activities
+    if (filters.status) {
+      conditions.push(`a.status = $${paramIndex}`);
+      params.push(filters.status);
+      paramIndex++;
+    } else {
+      conditions.push(`a.status IN ('upcoming', 'ongoing')`);
     }
 
-    // Build query with enhanced filtering
-    let query = supabaseAdmin
-      .from("activities")
-      .select(
-        `
-        *,
-        organizer:profiles!organizer_id (
-          id,
-          full_name,
-          profile_image
-        ),
-        club:clubs (
-          id,
-          name,
-          profile_image
-        )
-      `,
-      )
-      .order("date_time", { ascending: true });
-
-    // Apply filters
     if (filters.club_id) {
-      query = query.eq("club_id", filters.club_id);
+      conditions.push(`a.club_id = $${paramIndex}`);
+      params.push(filters.club_id);
+      paramIndex++;
     }
 
     if (filters.activity_type) {
-      query = query.eq("activity_type", filters.activity_type);
+      conditions.push(`a.activity_type = $${paramIndex}`);
+      params.push(filters.activity_type);
+      paramIndex++;
     }
 
     if (filters.location) {
-      query = query.ilike("location", `%${filters.location}%`);
+      conditions.push(`a.location ILIKE $${paramIndex}`);
+      params.push(`%${filters.location}%`);
+      paramIndex++;
     }
 
     if (filters.difficulty_level) {
-      query = query.eq("difficulty_level", filters.difficulty_level);
-    }
-
-    if (filters.status) {
-      query = query.eq("status", filters.status);
-    } else {
-      // Default to showing only upcoming activities for explore page
-      query = query.in("status", ["upcoming", "ongoing"]);
+      conditions.push(`a.difficulty_level = $${paramIndex}`);
+      params.push(filters.difficulty_level);
+      paramIndex++;
     }
 
     if (filters.date_from) {
-      query = query.gte("date_time", filters.date_from);
+      conditions.push(`a.date_time >= $${paramIndex}`);
+      params.push(filters.date_from);
+      paramIndex++;
     }
 
     if (filters.date_to) {
-      query = query.lte("date_time", filters.date_to);
+      conditions.push(`a.date_time <= $${paramIndex}`);
+      params.push(filters.date_to);
+      paramIndex++;
     }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+    // Get total count
+    const countResult = await db.query(
+      `SELECT COUNT(*) as total FROM activities a ${whereClause}`,
+      params
+    );
+
+    const total = parseInt(countResult.rows[0]?.total || '0');
 
     // Apply pagination
     const limit = filters.limit || 20;
     const offset = filters.offset || 0;
-    query = query.range(offset, offset + limit - 1);
 
-    const { data: activities, error, count } = await query;
-
-    if (error) {
-      console.error("Database error:", error);
-      // If table doesn't exist, return demo data
-      if (error.code === "42P01") {
-        console.log("Database tables not set up yet, returning demo data");
-        return res.json({
-          success: true,
-          data: [],
-          pagination: { total: 0, limit, offset },
-        });
-      }
-      // In non-production, gracefully fall back to empty list instead of 500
-      if (process.env.NODE_ENV !== "production") {
-        console.warn("Non-production environment: returning empty activities list on DB error");
-        return res.json({
-          success: true,
-          data: [],
-          pagination: { total: 0, limit, offset },
-        });
-      }
-      return res.json({
-        success: true,
-        data: [],
-        pagination: { total: 0, limit, offset },
-      });
-    }
-
-    // Add participant counts to activities
-    const activitiesWithCounts = await Promise.all(
-      (activities || []).map(async (activity) => {
-        const { count: participantCount } = await supabaseAdmin
-          .from("activity_participants")
-          .select("*", { count: "exact" })
-          .eq("activity_id", activity.id)
-          .eq("status", "joined");
-
-        return {
-          ...activity,
-          current_participants: participantCount || 0,
-        };
-      }),
+    // Main query with JOIN
+    const result = await db.query(
+      `SELECT 
+        a.*,
+        json_build_object(
+          'id', p.id,
+          'full_name', p.full_name,
+          'profile_image', p.profile_image
+        ) as organizer,
+        CASE WHEN a.club_id IS NOT NULL THEN
+          json_build_object(
+            'id', c.id,
+            'name', c.name,
+            'profile_image', c.profile_image
+          )
+        ELSE NULL END as club,
+        (SELECT COUNT(*) FROM activity_participants WHERE activity_id = a.id AND status = 'joined') as current_participants
+      FROM activities a
+      JOIN profiles p ON a.organizer_id = p.id
+      LEFT JOIN clubs c ON a.club_id = c.id
+      ${whereClause}
+      ORDER BY a.date_time ASC
+      LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`,
+      [...params, limit, offset]
     );
 
     res.json({
       success: true,
-      data: activitiesWithCounts,
+      data: result.rows || [],
       pagination: {
-        total: count || 0,
+        total,
         limit,
         offset,
       },
@@ -384,98 +242,55 @@ export const handleGetActivity = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
 
-    if (!supabaseAdmin) {
-      // Demo mode - return mock activity
-      const demoActivity = {
-        id: id,
-        title: "Demo Activity",
-        description: "This is a demo activity for development",
-        activity_type: "cycling",
-        organizer_id: "demo-user-1",
-        club_id: null,
-        date_time: new Date(Date.now() + 86400000).toISOString(),
-        location: "Demo Location",
-        coordinates: { lat: 51.5074, lng: -0.1278 },
-        max_participants: 10,
-        current_participants: 3,
-        difficulty_level: "beginner",
-        status: "upcoming",
-        price_per_person: 0,
-        created_at: new Date().toISOString(),
-        organizer: {
-          id: "demo-user-1",
-          full_name: "Demo User",
-          profile_image:
-            "https://images.unsplash.com/photo-1494790108755-2616b612b77c?w=40&h=40&fit=crop&crop=face",
-        },
-        participants: [],
-      };
-
-      return res.json({
-        success: true,
-        data: demoActivity,
-      });
-    }
-
-    const { data: activity, error } = await supabaseAdmin
-      .from("activities")
-      .select(
-        `
-        *,
-        organizer:profiles!organizer_id (
-          id,
-          full_name,
-          profile_image,
-          email
-        ),
-        club:clubs (
-          id,
-          name,
-          profile_image
-        ),
-        participants:activity_participants!inner (
-          id,
-          joined_at,
-          status,
-          user:profiles (
-            id,
-            full_name,
-            profile_image
+    // Use raw SQL for complex JOIN query
+    const result = await db.query(
+      `SELECT 
+        a.*,
+        json_build_object(
+          'id', p.id,
+          'full_name', p.full_name,
+          'profile_image', p.profile_image,
+          'email', p.email
+        ) as organizer,
+        CASE WHEN a.club_id IS NOT NULL THEN
+          json_build_object(
+            'id', c.id,
+            'name', c.name,
+            'profile_image', c.profile_image
           )
-        )
-      `,
-      )
-      .eq("id", id)
-      .single();
+        ELSE NULL END as club,
+        (SELECT COUNT(*) FROM activity_participants WHERE activity_id = a.id AND status = 'joined') as current_participants,
+        (SELECT json_agg(
+          json_build_object(
+            'id', ap.id,
+            'joined_at', ap.joined_at,
+            'status', ap.status,
+            'user', json_build_object(
+              'id', pu.id,
+              'full_name', pu.full_name,
+              'profile_image', pu.profile_image
+            )
+          )
+        ) FROM activity_participants ap
+        JOIN profiles pu ON ap.user_id = pu.id
+        WHERE ap.activity_id = a.id AND ap.status = 'joined') as participants
+      FROM activities a
+      JOIN profiles p ON a.organizer_id = p.id
+      LEFT JOIN clubs c ON a.club_id = c.id
+      WHERE a.id = $1`,
+      [id]
+    );
 
-    // Add current participants count
-    if (activity) {
-      const { count: participantCount } = await supabaseAdmin
-        .from("activity_participants")
-        .select("*", { count: "exact" })
-        .eq("activity_id", activity.id)
-        .eq("status", "joined");
-
-      activity.current_participants = participantCount || 0;
-    }
-
-    if (error) {
-      console.error("Database error:", error);
-      if (error.code === "PGRST116") {
-        return res.status(404).json({
-          success: false,
-          error: "Activity not found",
-        });
-      }
-      return res.status(500).json({
+    if (!result.rows || result.rows.length === 0) {
+      return res.status(404).json({
         success: false,
-        error: "Failed to fetch activity",
+        error: "Activity not found",
       });
     }
 
     res.json({
       success: true,
-      data: activity,
+      data: result.rows[0],
     });
   } catch (error) {
     console.error("Server error:", error);
@@ -499,36 +314,15 @@ export const handleCreateActivity = async (req: Request, res: Response) => {
 
     const validatedData = ActivitySchema.parse(req.body);
 
-    // Demo mode support
-    if (!supabaseAdmin) {
-      const demoActivity = {
-        id: `demo-activity-${Date.now()}`,
-        ...validatedData,
-        organizer_id: user.id,
-        current_participants: 0,
-        status: "upcoming",
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-
-      return res.status(201).json({
-        success: true,
-        data: demoActivity,
-        message: "Activity created successfully (demo mode)",
-      });
-    }
-
     // If club_id is provided, verify user is a member of that club
     if (validatedData.club_id) {
-      const { data: membership } = await supabaseAdmin
-        .from("club_memberships")
-        .select("*")
-        .eq("club_id", validatedData.club_id)
-        .eq("user_id", user.id)
-        .eq("status", "approved")
-        .single();
+      const membershipResult = await db.query(
+        `SELECT * FROM club_memberships 
+         WHERE club_id = $1 AND user_id = $2 AND status = 'approved'`,
+        [validatedData.club_id, user.id]
+      );
 
-      if (!membership) {
+      if (!membershipResult.rows || membershipResult.rows.length === 0) {
         return res.status(403).json({
           success: false,
           error:
@@ -547,77 +341,70 @@ export const handleCreateActivity = async (req: Request, res: Response) => {
     }
 
     // Ensure profile exists before creating activity
-    const { data: existingProfile, error: profileCheckError } =
-      await supabaseAdmin
-        .from("profiles")
-        .select("id")
-        .eq("id", user.id)
-        .single();
+    const profileResult = await db.query(
+      `SELECT id FROM profiles WHERE id = $1`,
+      [user.id]
+    );
 
-    if (profileCheckError && profileCheckError.code === "PGRST116") {
+    if (!profileResult.rows || profileResult.rows.length === 0) {
       // Profile doesn't exist, create one
       console.log("Profile doesn't exist for user, creating one...");
-      const { data: newProfile, error: profileCreateError } =
-        await supabaseAdmin
-          .from("profiles")
-          .insert({
-            id: user.id,
-            email: user.email,
-            full_name: user.email?.split("@")[0] || "User", // Use email prefix as name
-            created_at: new Date().toISOString(),
-            updated_at: new Date().toISOString(),
-          })
-          .select()
-          .single();
-
-      if (profileCreateError) {
-        console.error("Profile creation error:", profileCreateError);
-        return res.status(500).json({
-          success: false,
-          error: "Failed to create user profile",
-          details: profileCreateError,
-        });
-      }
-      console.log("Profile created successfully:", newProfile);
-    } else if (profileCheckError) {
-      console.error("Profile check error:", profileCheckError);
-      return res.status(500).json({
-        success: false,
-        error: "Failed to verify user profile",
-      });
+      await db.query(
+        `INSERT INTO profiles (id, email, full_name, created_at, updated_at)
+         VALUES ($1, $2, $3, NOW(), NOW())`,
+        [user.id, user.email, user.email?.split("@")[0] || "User"]
+      );
+      console.log("Profile created successfully");
     }
 
-    const { data: newActivity, error } = await supabaseAdmin
-      .from("activities")
-      .insert({
-        ...validatedData,
-        organizer_id: user.id,
-        status: "upcoming",
-      })
-      .select(
-        `
-        *,
-        organizer:profiles!organizer_id (
-          id,
-          full_name,
-          profile_image
-        )
-      `,
-      )
-      .single();
+    // Insert activity
+    const activityId = crypto.randomUUID();
+    const insertResult = await db.query(
+      `INSERT INTO activities (
+        id, title, description, activity_type, organizer_id, club_id,
+        date_time, location, coordinates, max_participants, difficulty_level,
+        activity_image, route_link, special_requirements, price_per_person,
+        activity_data, status, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'upcoming', NOW(), NOW())
+      RETURNING *`,
+      [
+        activityId,
+        validatedData.title,
+        validatedData.description || null,
+        validatedData.activity_type,
+        user.id,
+        validatedData.club_id || null,
+        validatedData.date_time,
+        validatedData.location,
+        validatedData.coordinates ? JSON.stringify(validatedData.coordinates) : null,
+        validatedData.max_participants,
+        validatedData.difficulty_level,
+        validatedData.activity_image || null,
+        validatedData.route_link || null,
+        validatedData.special_requirements || null,
+        validatedData.price_per_person,
+        validatedData.activity_data ? JSON.stringify(validatedData.activity_data) : '{}',
+      ]
+    );
 
-    if (error) {
-      console.error("Database error:", error);
-      return res.status(500).json({
-        success: false,
-        error: "Failed to create activity",
-        details: error,
-      });
-    }
+    // Fetch with organizer info
+    const result = await db.query(
+      `SELECT 
+        a.*,
+        json_build_object(
+          'id', p.id,
+          'full_name', p.full_name,
+          'profile_image', p.profile_image
+        ) as organizer
+      FROM activities a
+      JOIN profiles p ON a.organizer_id = p.id
+      WHERE a.id = $1`,
+      [activityId]
+    );
 
     res.status(201).json({
       success: true,
-      data: newActivity,
+      data: result.rows[0],
       message: "Activity created successfully",
     });
   } catch (error) {
@@ -649,42 +436,35 @@ export const handleUpdateActivity = async (req: Request, res: Response) => {
       });
     }
 
-    if (!supabaseAdmin) {
-      return res.json({
-        success: true,
-        data: { id, ...req.body },
-        message: "Activity updated successfully (demo mode)",
-      });
-    }
+    // Check if activity exists and user has permission
+    const activityResult = await db.query(
+      `SELECT a.*, c.id as club_exists 
+       FROM activities a
+       LEFT JOIN clubs c ON a.club_id = c.id
+       WHERE a.id = $1`,
+      [id]
+    );
 
-    // First check if activity exists and user has permission
-    const { data: activity } = await supabaseAdmin
-      .from("activities")
-      .select("*, club:clubs(id)")
-      .eq("id", id)
-      .single();
-
-    if (!activity) {
+    if (!activityResult.rows || activityResult.rows.length === 0) {
       return res.status(404).json({
         success: false,
         error: "Activity not found",
       });
     }
 
+    const activity = activityResult.rows[0];
+
     // Check if user is the organizer or a club manager
     let hasPermission = activity.organizer_id === user.id;
 
     if (!hasPermission && activity.club_id) {
-      const { data: membership } = await supabaseAdmin
-        .from("club_memberships")
-        .select("*")
-        .eq("club_id", activity.club_id)
-        .eq("user_id", user.id)
-        .eq("role", "manager")
-        .eq("status", "approved")
-        .single();
+      const membershipResult = await db.query(
+        `SELECT * FROM club_memberships 
+         WHERE club_id = $1 AND user_id = $2 AND role = 'manager' AND status = 'approved'`,
+        [activity.club_id, user.id]
+      );
 
-      hasPermission = !!membership;
+      hasPermission = membershipResult.rows && membershipResult.rows.length > 0;
     }
 
     if (!hasPermission) {
@@ -707,33 +487,58 @@ export const handleUpdateActivity = async (req: Request, res: Response) => {
       }
     }
 
-    const { data: updatedActivity, error } = await supabaseAdmin
-      .from("activities")
-      .update({ ...updates, updated_at: new Date().toISOString() })
-      .eq("id", id)
-      .select(
-        `
-        *,
-        organizer:profiles!organizer_id (
-          id,
-          full_name,
-          profile_image
-        )
-      `,
-      )
-      .single();
+    // Build update query dynamically
+    const updateFields: string[] = [];
+    const updateValues: any[] = [];
+    let paramIndex = 1;
 
-    if (error) {
-      console.error("Database error:", error);
-      return res.status(500).json({
+    const allowedFields = [
+      'title', 'description', 'activity_type', 'date_time', 'location',
+      'coordinates', 'max_participants', 'difficulty_level', 'activity_image',
+      'route_link', 'special_requirements', 'price_per_person', 'activity_data'
+    ];
+
+    for (const [key, value] of Object.entries(updates)) {
+      if (allowedFields.includes(key) && value !== undefined) {
+        updateFields.push(`${key} = $${paramIndex}`);
+        updateValues.push(key === 'coordinates' || key === 'activity_data' ? JSON.stringify(value) : value);
+        paramIndex++;
+      }
+    }
+
+    if (updateFields.length === 0) {
+      return res.status(400).json({
         success: false,
-        error: "Failed to update activity",
+        error: "No valid fields to update",
       });
     }
 
+    updateFields.push(`updated_at = NOW()`);
+    updateValues.push(id);
+
+    await db.query(
+      `UPDATE activities SET ${updateFields.join(', ')} WHERE id = $${paramIndex}`,
+      updateValues
+    );
+
+    // Fetch updated activity with organizer info
+    const result = await db.query(
+      `SELECT 
+        a.*,
+        json_build_object(
+          'id', p.id,
+          'full_name', p.full_name,
+          'profile_image', p.profile_image
+        ) as organizer
+      FROM activities a
+      JOIN profiles p ON a.organizer_id = p.id
+      WHERE a.id = $1`,
+      [id]
+    );
+
     res.json({
       success: true,
-      data: updatedActivity,
+      data: result.rows[0],
       message: "Activity updated successfully",
     });
   } catch (error) {
@@ -765,41 +570,32 @@ export const handleDeleteActivity = async (req: Request, res: Response) => {
       });
     }
 
-    if (!supabaseAdmin) {
-      return res.json({
-        success: true,
-        message: "Activity cancelled successfully (demo mode)",
-      });
-    }
-
     // Check if activity exists and user has permission
-    const { data: activity } = await supabaseAdmin
-      .from("activities")
-      .select("*")
-      .eq("id", id)
-      .single();
+    const activityResult = await db.query(
+      `SELECT * FROM activities WHERE id = $1`,
+      [id]
+    );
 
-    if (!activity) {
+    if (!activityResult.rows || activityResult.rows.length === 0) {
       return res.status(404).json({
         success: false,
         error: "Activity not found",
       });
     }
 
+    const activity = activityResult.rows[0];
+
     // Check if user is the organizer or a club manager
     let hasPermission = activity.organizer_id === user.id;
 
     if (!hasPermission && activity.club_id) {
-      const { data: membership } = await supabaseAdmin
-        .from("club_memberships")
-        .select("*")
-        .eq("club_id", activity.club_id)
-        .eq("user_id", user.id)
-        .eq("role", "manager")
-        .eq("status", "approved")
-        .single();
+      const membershipResult = await db.query(
+        `SELECT * FROM club_memberships 
+         WHERE club_id = $1 AND user_id = $2 AND role = 'manager' AND status = 'approved'`,
+        [activity.club_id, user.id]
+      );
 
-      hasPermission = !!membership;
+      hasPermission = membershipResult.rows && membershipResult.rows.length > 0;
     }
 
     if (!hasPermission) {
@@ -810,21 +606,10 @@ export const handleDeleteActivity = async (req: Request, res: Response) => {
     }
 
     // Instead of deleting, mark as cancelled to preserve history
-    const { error } = await supabaseAdmin
-      .from("activities")
-      .update({
-        status: "cancelled",
-        updated_at: new Date().toISOString(),
-      })
-      .eq("id", id);
-
-    if (error) {
-      console.error("Database error:", error);
-      return res.status(500).json({
-        success: false,
-        error: "Failed to cancel activity",
-      });
-    }
+    await db.query(
+      `UPDATE activities SET status = 'cancelled', updated_at = NOW() WHERE id = $1`,
+      [id]
+    );
 
     res.json({
       success: true,
@@ -856,44 +641,28 @@ export const handleRequestJoinActivity = async (
 
     const { message } = JoinActivityRequestSchema.parse(req.body || {});
 
-    if (!supabaseAdmin) {
-      return res
-        .status(201)
-        .json({
-          success: true,
-          data: {
-            id: `demo-${Date.now()}`,
-            activity_id: id,
-            user_id: user.id,
-            status: "pending",
-            message,
-          },
-        });
-    }
+    // Fetch activity
+    const activityResult = await db.query(
+      `SELECT * FROM activities WHERE id = $1 AND status = 'upcoming'`,
+      [id]
+    );
 
-    // Fetch activity and counts
-    const { data: activity } = await supabaseAdmin
-      .from("activities")
-      .select("*")
-      .eq("id", id)
-      .eq("status", "upcoming")
-      .single();
-
-    if (!activity) {
+    if (!activityResult.rows || activityResult.rows.length === 0) {
       return res
         .status(404)
         .json({ success: false, error: "Activity not found or not open" });
     }
 
-    // Prevent duplicate requests
-    const { data: existing } = await supabaseAdmin
-      .from("activity_participants")
-      .select("*")
-      .eq("activity_id", id)
-      .eq("user_id", user.id)
-      .single();
+    const activity = activityResult.rows[0];
 
-    if (existing) {
+    // Prevent duplicate requests
+    const existingResult = await db.query(
+      `SELECT * FROM activity_participants WHERE activity_id = $1 AND user_id = $2`,
+      [id, user.id]
+    );
+
+    if (existingResult.rows && existingResult.rows.length > 0) {
+      const existing = existingResult.rows[0];
       if (existing.status === "joined") {
         return res
           .status(400)
@@ -911,31 +680,25 @@ export const handleRequestJoinActivity = async (
       }
     }
 
-    // Count joined
-    const { count: joinedCount } = await supabaseAdmin
-      .from("activity_participants")
-      .select("*", { count: "exact" })
-      .eq("activity_id", id)
-      .eq("status", "joined");
+    // Count joined participants
+    const countResult = await db.query(
+      `SELECT COUNT(*) as count FROM activity_participants 
+       WHERE activity_id = $1 AND status = 'joined'`,
+      [id]
+    );
 
-    const isFull =
-      activity.max_participants &&
-      joinedCount !== null &&
-      joinedCount >= activity.max_participants;
+    const joinedCount = parseInt(countResult.rows[0]?.count || '0');
+    const isFull = activity.max_participants && joinedCount >= activity.max_participants;
     const status = isFull ? "waitlisted" : "pending";
 
-    const { data: request, error: insertError } = await supabaseAdmin
-      .from("activity_participants")
-      .insert({ activity_id: id, user_id: user.id, status, message })
-      .select("*")
-      .single();
-
-    if (insertError) {
-      console.error("Join request error:", insertError);
-      return res
-        .status(500)
-        .json({ success: false, error: "Failed to create join request" });
-    }
+    // Insert join request
+    const requestId = crypto.randomUUID();
+    const insertResult = await db.query(
+      `INSERT INTO activity_participants (id, activity_id, user_id, status, joined_at)
+       VALUES ($1, $2, $3, $4, NOW())
+       RETURNING *`,
+      [requestId, id, user.id, status]
+    );
 
     // Notify organizer
     try {
@@ -950,7 +713,10 @@ export const handleRequestJoinActivity = async (
       console.warn("Notification error (join request):", e);
     }
 
-    return res.status(201).json({ success: true, data: request });
+    return res.status(201).json({ 
+      success: true, 
+      data: insertResult.rows[0] 
+    });
   } catch (error) {
     if (error instanceof z.ZodError) {
       return res
@@ -979,31 +745,30 @@ export const handleJoinActivity = async (req: Request, res: Response) => {
       });
     }
 
-    if (!supabaseAdmin) {
-      return res.json({
-        success: true,
-        message: "Successfully joined activity (demo mode)",
+    // Check if activity exists
+    const activityResult = await db.query(
+      `SELECT * FROM activities WHERE id = $1 AND status = 'upcoming'`,
+      [id]
+    );
+
+    if (!activityResult.rows || activityResult.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        error: "Activity not found or not available for joining",
       });
     }
 
-    // Check if activity exists and get current participants
-    const { data: activity, error: activityError } = await supabaseAdmin
-      .from("activities")
-      .select(`*`)
-      .eq("id", id)
-      .eq("status", "upcoming")
-      .single();
+    const activity = activityResult.rows[0];
 
     // If activity is club-only, ensure requester is an approved member
-    if (activity?.club_id) {
-      const { data: membership } = await supabaseAdmin
-        .from("club_memberships")
-        .select("*")
-        .eq("club_id", activity.club_id)
-        .eq("user_id", user.id)
-        .eq("status", "approved")
-        .single();
-      if (!membership) {
+    if (activity.club_id) {
+      const membershipResult = await db.query(
+        `SELECT * FROM club_memberships 
+         WHERE club_id = $1 AND user_id = $2 AND status = 'approved'`,
+        [activity.club_id, user.id]
+      );
+      
+      if (!membershipResult.rows || membershipResult.rows.length === 0) {
         return res.status(403).json({
           success: false,
           error: "You must be a member of this club to join its activities",
@@ -1011,33 +776,23 @@ export const handleJoinActivity = async (req: Request, res: Response) => {
       }
     }
 
-    // Get current participant count separately
-    if (activity && !activityError) {
-      const { count: participantCount } = await supabaseAdmin
-        .from("activity_participants")
-        .select("*", { count: "exact" })
-        .eq("activity_id", activity.id)
-        .eq("status", "joined");
+    // Get current participant count
+    const countResult = await db.query(
+      `SELECT COUNT(*) as count FROM activity_participants 
+       WHERE activity_id = $1 AND status = 'joined'`,
+      [id]
+    );
+    const currentCount = parseInt(countResult.rows[0]?.count || '0');
 
-      activity.current_participants = participantCount || 0;
-    }
+    // Check if user already joined
+    const existingResult = await db.query(
+      `SELECT * FROM activity_participants WHERE activity_id = $1 AND user_id = $2`,
+      [id, user.id]
+    );
 
-    if (activityError || !activity) {
-      return res.status(404).json({
-        success: false,
-        error: "Activity not found or not available for joining",
-      });
-    }
-
-    // Check if user already joined (including those who left)
-    const { data: existingParticipation } = await supabaseAdmin
-      .from("activity_participants")
-      .select("*")
-      .eq("activity_id", id)
-      .eq("user_id", user.id)
-      .single();
-
-    if (existingParticipation) {
+    if (existingResult.rows && existingResult.rows.length > 0) {
+      const existingParticipation = existingResult.rows[0];
+      
       if (existingParticipation.status === "joined") {
         return res.status(400).json({
           success: false,
@@ -1045,22 +800,12 @@ export const handleJoinActivity = async (req: Request, res: Response) => {
         });
       } else if (existingParticipation.status === "left") {
         // User previously left, allow them to rejoin
-        const { error: rejoinError } = await supabaseAdmin
-          .from("activity_participants")
-          .update({
-            status: "joined",
-            joined_at: new Date().toISOString(),
-          })
-          .eq("activity_id", id)
-          .eq("user_id", user.id);
-
-        if (rejoinError) {
-          console.error("Database error:", rejoinError);
-          return res.status(500).json({
-            success: false,
-            error: "Failed to rejoin activity",
-          });
-        }
+        await db.query(
+          `UPDATE activity_participants 
+           SET status = 'joined', joined_at = NOW() 
+           WHERE activity_id = $1 AND user_id = $2`,
+          [id, user.id]
+        );
 
         return res.json({
           success: true,
@@ -1070,11 +815,7 @@ export const handleJoinActivity = async (req: Request, res: Response) => {
     }
 
     // Check if activity is full
-    const currentCount = activity.current_participants || 0;
-    if (
-      activity.max_participants &&
-      currentCount >= activity.max_participants
-    ) {
+    if (activity.max_participants && currentCount >= activity.max_participants) {
       return res.status(400).json({
         success: false,
         error: "Activity is full",
@@ -1091,35 +832,30 @@ export const handleJoinActivity = async (req: Request, res: Response) => {
     }
 
     // Add user to activity
-    const { error: joinError } = await supabaseAdmin
-      .from("activity_participants")
-      .insert({
-        activity_id: id,
-        user_id: user.id,
-        status: "joined",
-      });
-
-    if (joinError) {
-      console.error("Database error:", joinError);
-      return res.status(500).json({
-        success: false,
-        error: "Failed to join activity",
-      });
-    }
+    const participantId = crypto.randomUUID();
+    await db.query(
+      `INSERT INTO activity_participants (id, activity_id, user_id, status, joined_at)
+       VALUES ($1, $2, $3, 'joined', NOW())`,
+      [participantId, id, user.id]
+    );
 
     // Create notification for organizer (if different from user)
     if (activity.organizer_id !== user.id) {
-      await createNotification(
-        activity.organizer_id,
-        "activity_joined",
-        "New participant joined your activity",
-        `Someone joined "${activity.title}"`,
-        {
-          activity_id: id,
-          participant_id: user.id,
-          activity_title: activity.title,
-        },
-      );
+      try {
+        await createNotification(
+          activity.organizer_id,
+          "activity_joined",
+          "New participant joined your activity",
+          `Someone joined "${activity.title}"`,
+          {
+            activity_id: id,
+            participant_id: user.id,
+            activity_title: activity.title,
+          },
+        );
+      } catch (e) {
+        console.warn("Notification error:", e);
+      }
     }
 
     res.json({
@@ -1150,58 +886,60 @@ export const handleApproveActivityRequest = async (
         .json({ success: false, error: "Authentication required" });
     }
 
-    if (!supabaseAdmin) {
-      return res.json({
-        success: true,
-        message: "Request approved (demo mode)",
-      });
+    // Verify organizer owns activity
+    const activityResult = await db.query(
+      `SELECT * FROM activities WHERE id = $1`,
+      [id]
+    );
+
+    if (!activityResult.rows || activityResult.rows.length === 0) {
+      return res
+        .status(404)
+        .json({ success: false, error: "Activity not found" });
     }
 
-    // Verify organizer owns activity
-    const { data: activity } = await supabaseAdmin
-      .from("activities")
-      .select("*")
-      .eq("id", id)
-      .single();
+    const activity = activityResult.rows[0];
 
-    if (!activity || activity.organizer_id !== user.id) {
+    if (activity.organizer_id !== user.id) {
       return res
         .status(403)
         .json({ success: false, error: "Only the organizer can approve" });
     }
 
     // Check capacity
-    const { count: joinedCount } = await supabaseAdmin
-      .from("activity_participants")
-      .select("*", { count: "exact" })
-      .eq("activity_id", id)
-      .eq("status", "joined");
+    const countResult = await db.query(
+      `SELECT COUNT(*) as count FROM activity_participants 
+       WHERE activity_id = $1 AND status = 'joined'`,
+      [id]
+    );
 
-    const isFull =
-      activity.max_participants &&
-      joinedCount !== null &&
-      joinedCount >= activity.max_participants;
+    const joinedCount = parseInt(countResult.rows[0]?.count || '0');
+    const isFull = activity.max_participants && joinedCount >= activity.max_participants;
+    
     if (isFull) {
       return res
         .status(400)
         .json({ success: false, error: "Activity is full" });
     }
 
-    const { data: updated, error } = await supabaseAdmin
-      .from("activity_participants")
-      .update({ status: "joined", joined_at: new Date().toISOString() })
-      .eq("id", requestId)
-      .eq("activity_id", id)
-      .select("*")
-      .single();
+    // Update request status
+    const updateResult = await db.query(
+      `UPDATE activity_participants 
+       SET status = 'joined', joined_at = NOW() 
+       WHERE id = $1 AND activity_id = $2
+       RETURNING *`,
+      [requestId, id]
+    );
 
-    if (error) {
-      console.error("Approve request error:", error);
+    if (!updateResult.rows || updateResult.rows.length === 0) {
       return res
-        .status(500)
-        .json({ success: false, error: "Failed to approve request" });
+        .status(404)
+        .json({ success: false, error: "Request not found" });
     }
 
+    const updated = updateResult.rows[0];
+
+    // Notify user
     try {
       await createNotification(
         updated.user_id,
@@ -1210,7 +948,9 @@ export const handleApproveActivityRequest = async (
         "Your request was approved",
         { activity_id: id },
       );
-    } catch {}
+    } catch (e) {
+      console.warn("Notification error:", e);
+    }
 
     return res.json({
       success: true,
@@ -1239,35 +979,32 @@ export const handleDenyActivityRequest = async (
         .json({ success: false, error: "Authentication required" });
     }
 
-    if (!supabaseAdmin) {
-      return res.json({ success: true, message: "Request denied (demo mode)" });
+    // Verify organizer
+    const activityResult = await db.query(
+      `SELECT * FROM activities WHERE id = $1`,
+      [id]
+    );
+
+    if (!activityResult.rows || activityResult.rows.length === 0) {
+      return res
+        .status(404)
+        .json({ success: false, error: "Activity not found" });
     }
 
-    // Verify organizer
-    const { data: activity } = await supabaseAdmin
-      .from("activities")
-      .select("*")
-      .eq("id", id)
-      .single();
+    const activity = activityResult.rows[0];
 
-    if (!activity || activity.organizer_id !== user.id) {
+    if (activity.organizer_id !== user.id) {
       return res
         .status(403)
         .json({ success: false, error: "Only the organizer can deny" });
     }
 
-    const { error } = await supabaseAdmin
-      .from("activity_participants")
-      .update({ status: "denied" })
-      .eq("id", requestId)
-      .eq("activity_id", id);
-
-    if (error) {
-      console.error("Deny request error:", error);
-      return res
-        .status(500)
-        .json({ success: false, error: "Failed to deny request" });
-    }
+    await db.query(
+      `UPDATE activity_participants 
+       SET status = 'denied' 
+       WHERE id = $1 AND activity_id = $2`,
+      [requestId, id]
+    );
 
     return res.json({ success: true, message: "Request denied" });
   } catch (error) {
@@ -1288,23 +1025,14 @@ export const handleLeaveActivity = async (req: Request, res: Response) => {
       });
     }
 
-    if (!supabaseAdmin) {
-      return res.json({
-        success: true,
-        message: "Successfully left activity (demo mode)",
-      });
-    }
-
     // Check if user is actually a participant
-    const { data: participation } = await supabaseAdmin
-      .from("activity_participants")
-      .select("*")
-      .eq("activity_id", id)
-      .eq("user_id", user.id)
-      .eq("status", "joined")
-      .single();
+    const participationResult = await db.query(
+      `SELECT * FROM activity_participants 
+       WHERE activity_id = $1 AND user_id = $2 AND status = 'joined'`,
+      [id, user.id]
+    );
 
-    if (!participation) {
+    if (!participationResult.rows || participationResult.rows.length === 0) {
       return res.status(400).json({
         success: false,
         error: "You are not a participant in this activity",
@@ -1312,19 +1040,12 @@ export const handleLeaveActivity = async (req: Request, res: Response) => {
     }
 
     // Update status to 'left' instead of deleting
-    const { error } = await supabaseAdmin
-      .from("activity_participants")
-      .update({ status: "left" })
-      .eq("activity_id", id)
-      .eq("user_id", user.id);
-
-    if (error) {
-      console.error("Database error:", error);
-      return res.status(500).json({
-        success: false,
-        error: "Failed to leave activity",
-      });
-    }
+    await db.query(
+      `UPDATE activity_participants 
+       SET status = 'left' 
+       WHERE activity_id = $1 AND user_id = $2`,
+      [id, user.id]
+    );
 
     res.json({
       success: true,
@@ -1356,72 +1077,37 @@ export const handleGetUserActivityHistory = async (
 
     const { status = "completed", limit = 20, offset = 0 } = req.query;
 
-    if (!supabaseAdmin) {
-      // Demo mode - return mock past activities
-      const demoHistory = [
-        {
-          id: "demo-past-1",
-          title: "Morning Cycle at Richmond Park",
-          description: "Great morning ride with the cycling group",
-          activity_type: "cycling",
-          date_time: new Date(Date.now() - 86400000 * 7).toISOString(), // 1 week ago
-          location: "Richmond Park",
-          organizer_name: "Sarah Johnson",
-          participation_status: "completed",
-          user_rating: 4.5,
-          review_count: 3,
-        },
-        {
-          id: "demo-past-2",
-          title: "Climbing Session at Westway",
-          description: "Indoor climbing session for beginners",
-          activity_type: "climbing",
-          date_time: new Date(Date.now() - 86400000 * 14).toISOString(), // 2 weeks ago
-          location: "Westway Climbing Centre",
-          organizer_name: "Mike Chen",
-          participation_status: "completed",
-          user_rating: 5.0,
-          review_count: 2,
-        },
-      ];
-
-      return res.json({
-        success: true,
-        data: demoHistory,
-        pagination: { total: demoHistory.length, limit: 20, offset: 0 },
-      });
-    }
-
-    // Get user's activity history from database
-    const { data: historyData, error } = await supabaseAdmin.rpc(
-      "get_user_activity_history",
-      {
-        user_uuid: user.id,
-        activity_status: status,
-      },
+    // Use raw SQL for complex query
+    const result = await db.query(
+      `SELECT 
+        a.id,
+        a.title,
+        a.description,
+        a.activity_type,
+        a.date_time,
+        a.location,
+        p.full_name as organizer_name,
+        ap.status as participation_status,
+        COALESCE(AVG(ar.rating), 0) as user_rating,
+        COUNT(ar.id) as review_count
+      FROM activity_participants ap
+      JOIN activities a ON ap.activity_id = a.id
+      JOIN profiles p ON a.organizer_id = p.id
+      LEFT JOIN activity_reviews ar ON a.id = ar.activity_id
+      WHERE ap.user_id = $1 AND ap.status = $2
+      GROUP BY a.id, a.title, a.description, a.activity_type, a.date_time, a.location, p.full_name, ap.status
+      ORDER BY a.date_time DESC
+      LIMIT $3 OFFSET $4`,
+      [user.id, status, Number(limit), Number(offset)]
     );
-
-    if (error) {
-      console.error("Error fetching user activity history:", error);
-      return res.status(500).json({
-        success: false,
-        error: "Failed to fetch activity history",
-      });
-    }
-
-    // Apply pagination
-    const startIndex = parseInt(offset as string) || 0;
-    const pageSize = parseInt(limit as string) || 20;
-    const paginatedData =
-      historyData?.slice(startIndex, startIndex + pageSize) || [];
 
     res.json({
       success: true,
-      data: paginatedData,
-      pagination: {
-        total: historyData?.length || 0,
-        limit: pageSize,
-        offset: startIndex,
+      data: result.rows || [],
+      pagination: { 
+        total: result.rows?.length || 0, 
+        limit: Number(limit), 
+        offset: Number(offset) 
       },
     });
   } catch (error) {
@@ -1437,76 +1123,30 @@ export const handleGetParticipants = async (req: Request, res: Response) => {
   try {
     const { id } = req.params; // activity id
 
-    if (!supabaseAdmin) {
-      // Demo mode participants
-      const demoParticipants = [
-        {
-          id: "demo-participant-1",
-          user_id: "demo-user-1",
-          activity_id: id,
-          joined_at: new Date().toISOString(),
-          status: "joined",
-          user: {
-            id: "demo-user-1",
-            full_name: "Sarah Johnson",
-            profile_image:
-              "https://images.unsplash.com/photo-1494790108755-2616b612b77c?w=40&h=40&fit=crop&crop=face",
-          },
-        },
-        {
-          id: "demo-participant-2",
-          user_id: "demo-user-2",
-          activity_id: id,
-          joined_at: new Date().toISOString(),
-          status: "joined",
-          user: {
-            id: "demo-user-2",
-            full_name: "Mike Chen",
-            profile_image:
-              "https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=40&h=40&fit=crop&crop=face",
-          },
-        },
-      ];
-
-      return res.json({
-        success: true,
-        data: demoParticipants,
-      });
-    }
-
-    // Get all active participants for the activity
-    const { data: participants, error } = await supabaseAdmin
-      .from("activity_participants")
-      .select(
-        `
-        id,
-        user_id,
-        activity_id,
-        joined_at,
-        status,
-        user:profiles (
-          id,
-          full_name,
-          profile_image,
-          email
-        )
-      `,
-      )
-      .eq("activity_id", id)
-      .eq("status", "joined")
-      .order("joined_at", { ascending: true });
-
-    if (error) {
-      console.error("Database error:", error);
-      return res.status(500).json({
-        success: false,
-        error: "Failed to fetch participants",
-      });
-    }
+    // Use raw SQL for JOIN query
+    const result = await db.query(
+      `SELECT 
+        ap.id,
+        ap.user_id,
+        ap.activity_id,
+        ap.joined_at,
+        ap.status,
+        json_build_object(
+          'id', p.id,
+          'full_name', p.full_name,
+          'profile_image', p.profile_image,
+          'email', p.email
+        ) as user
+      FROM activity_participants ap
+      JOIN profiles p ON ap.user_id = p.id
+      WHERE ap.activity_id = $1 AND ap.status = 'joined'
+      ORDER BY ap.joined_at ASC`,
+      [id]
+    );
 
     res.json({
       success: true,
-      data: participants || [],
+      data: result.rows || [],
     });
   } catch (error) {
     console.error("Server error:", error);

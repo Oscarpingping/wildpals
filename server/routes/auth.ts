@@ -1,6 +1,8 @@
 import { Request, Response } from "express";
 import { z } from "zod";
-import { supabaseAdmin, getUserFromToken } from "../lib/supabase";
+import { getUserFromToken } from "../lib/auth";
+import { from } from "../lib/db-helpers";
+import { db } from "../lib/postgres";
 
 const ProfileUpdateSchema = z.object({
   // Basic Info
@@ -66,66 +68,17 @@ const ProfileUpdateSchema = z.object({
 
 export const handleGetProfile = async (req: Request, res: Response) => {
   try {
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      // Return comprehensive demo profile for development
-      const demoProfile = {
-        id: "demo-user-1",
-        email: "demo@example.com",
-        full_name: "Demo User",
-        university: "Demo University",
-        institution: "Demo University",
-        bio: "This is a demo profile for testing purposes.",
-        profile_image: null,
-        phone: null,
-        gender: null,
-        age: null,
-        date_of_birth: null,
-        nationality: null,
-        occupation: null,
-        location: null,
-        visibility_settings: {},
-        sports: [],
-        achievements: [],
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-      return res.json(demoProfile);
-    }
-
     const user = await getUserFromToken(req.headers.authorization || "");
 
     if (!user) {
-      // In demo mode, return comprehensive sample profile instead of 401 error
-      const demoProfile = {
-        id: "demo-user-1",
-        email: "demo@example.com",
-        full_name: "Demo User",
-        university: "Demo University",
-        institution: "Demo University",
-        bio: "Demo profile - authentication not configured",
-        profile_image: null,
-        phone: null,
-        gender: null,
-        age: null,
-        date_of_birth: null,
-        nationality: null,
-        occupation: null,
-        location: null,
-        visibility_settings: {},
-        sports: [],
-        achievements: [],
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-      return res.json(demoProfile);
+      return res.status(401).json({ error: "Authentication required" });
     }
 
-    const { data: profile, error } = await supabaseAdmin
-      .from("profiles")
+    const { data: profile, error } = await from("profiles")
       .select("*")
       .eq("id", user.id)
-      .single();
+      .single()
+      .execute();
 
     if (error) {
       console.error("Database error:", error);
@@ -144,37 +97,6 @@ export const handleUpdateProfile = async (req: Request, res: Response) => {
     console.log('=== PROFILE UPDATE REQUEST ===');
     console.log('Request body:', JSON.stringify(req.body, null, 2));
     console.log('Request headers authorization:', req.headers.authorization);
-    console.log('supabaseAdmin exists:', !!supabaseAdmin);
-
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      // Return demo response in development mode
-      const demoProfile = {
-        id: "demo-user-id",
-        email: req.body.email || "demo@example.com",
-        full_name: req.body.full_name || "Demo User",
-        bio: req.body.bio || "Demo user profile",
-        profile_image: req.body.profile_image || null,
-        university: req.body.institution || "Demo University",
-        institution: req.body.institution || "Demo University",
-        phone: req.body.phone || null,
-        gender: req.body.gender || null,
-        age: req.body.age || null,
-        date_of_birth: req.body.date_of_birth || null,
-        nationality: req.body.nationality || null,
-        occupation: req.body.occupation || null,
-        location: req.body.location || null,
-        visibility_settings: req.body.visibility_settings || {},
-        sports: req.body.sports || [],
-        achievements: req.body.achievements || [],
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-
-      console.log('Returning demo profile:', demoProfile);
-      return res.json(demoProfile);
-    }
-
 
     const user = await getUserFromToken(req.headers.authorization || "");
 
@@ -203,32 +125,35 @@ export const handleUpdateProfile = async (req: Request, res: Response) => {
 
     console.log('Clean profile data for update:', cleanProfileData);
 
-    // Start a transaction to update profile, sports, and achievements
-    const { data: updatedProfile, error: profileError } = await supabaseAdmin
-      .from("profiles")
+    // Update profile
+    const { data: updatedProfile, error: profileError } = await from("profiles")
       .update(cleanProfileData)
       .eq("id", user.id)
-      .select("*")
-      .single();
+      .execute();
 
     if (profileError) {
       console.error("Profile update error:", profileError);
       console.error("Profile update data that failed:", profileData);
       return res.status(500).json({
         error: "Failed to update profile",
-        details: profileError.message,
-        code: profileError.code
+        details: profileError instanceof Error ? profileError.message : "Unknown error"
       });
+    }
+
+    const profile = updatedProfile && updatedProfile.length > 0 ? updatedProfile[0] : null;
+
+    if (!profile) {
+      return res.status(404).json({ error: "Profile not found" });
     }
 
     // Update sports if provided (skip if tables don't exist)
     if (sports && Array.isArray(sports)) {
       try {
         // Delete existing sports
-        await supabaseAdmin
-          .from("profile_sports")
+        await from("profile_sports")
           .delete()
-          .eq("profile_id", user.id);
+          .eq("profile_id", user.id)
+          .execute();
 
         // Insert new sports
         if (sports.length > 0) {
@@ -243,14 +168,9 @@ export const handleUpdateProfile = async (req: Request, res: Response) => {
             preferences: sport.preferences || [],
           }));
 
-          const { error: sportsError } = await supabaseAdmin
-            .from("profile_sports")
-            .insert(sportsData);
-
-          if (sportsError) {
-            console.error("Sports update error:", sportsError);
-            // Don't fail the whole request, just log the error
-          }
+          await from("profile_sports")
+            .insert(sportsData)
+            .execute();
         }
       } catch (sportsError) {
         console.error("Sports table may not exist, skipping sports update:", sportsError);
@@ -261,10 +181,10 @@ export const handleUpdateProfile = async (req: Request, res: Response) => {
     if (achievements && Array.isArray(achievements)) {
       try {
         // Delete existing achievements
-        await supabaseAdmin
-          .from("profile_achievements")
+        await from("profile_achievements")
           .delete()
-          .eq("profile_id", user.id);
+          .eq("profile_id", user.id)
+          .execute();
 
         // Insert new achievements
         if (achievements.length > 0) {
@@ -277,14 +197,9 @@ export const handleUpdateProfile = async (req: Request, res: Response) => {
             verified: achievement.verified || false,
           }));
 
-          const { error: achievementsError } = await supabaseAdmin
-            .from("profile_achievements")
-            .insert(achievementsData);
-
-          if (achievementsError) {
-            console.error("Achievements update error:", achievementsError);
-            // Don't fail the whole request, just log the error
-          }
+          await from("profile_achievements")
+            .insert(achievementsData)
+            .execute();
         }
       } catch (achievementsError) {
         console.error("Achievements table may not exist, skipping achievements update:", achievementsError);
@@ -293,7 +208,7 @@ export const handleUpdateProfile = async (req: Request, res: Response) => {
 
     // Return the updated profile with related data
     const response = {
-      ...updatedProfile,
+      ...profile,
       sports: sports || [],
       achievements: achievements || [],
     };
@@ -319,66 +234,41 @@ export const handleUpdateProfile = async (req: Request, res: Response) => {
 
 export const handleGetUserClubs = async (req: Request, res: Response) => {
   try {
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      // Return demo data for development
-      const demoClubs = [
-        {
-          id: "oucc",
-          name: "Oxford University Cycling Club",
-          type: "cycling",
-          location: "Oxford, UK",
-          userRole: "member",
-        },
-        {
-          id: "westway",
-          name: "Westway Climbing Centre",
-          type: "climbing",
-          location: "London, UK",
-          userRole: "manager",
-        },
-      ];
-      return res.json(demoClubs);
-    }
-
     const user = await getUserFromToken(req.headers.authorization || "");
 
     if (!user) {
-      // In demo mode, return sample data instead of 401 error
-      const demoClubs = [
-        {
-          id: "oucc",
-          name: "Oxford University Cycling Club",
-          type: "cycling",
-          location: "Oxford, UK",
-          userRole: "member",
-        },
-      ];
-      return res.json(demoClubs);
+      return res.status(401).json({ error: "Authentication required" });
     }
 
-    const { data: memberships, error } = await supabaseAdmin
-      .from("club_memberships")
-      .select(
-        `
-        role,
-        status,
-        club:clubs(*)
-      `,
-      )
-      .eq("user_id", user.id)
-      .eq("status", "approved");
+    // Use raw SQL for JOIN query
+    const result = await db.query(
+      `SELECT 
+        cm.role,
+        cm.status,
+        json_build_object(
+          'id', c.id,
+          'name', c.name,
+          'description', c.description,
+          'type', c.type,
+          'location', c.location,
+          'profile_image', c.profile_image,
+          'website', c.website,
+          'contact_email', c.contact_email,
+          'member_count', c.member_count,
+          'created_by', c.created_by,
+          'created_at', c.created_at,
+          'updated_at', c.updated_at
+        ) as club
+       FROM public.club_memberships cm
+       JOIN public.clubs c ON cm.club_id = c.id
+       WHERE cm.user_id = $1 AND cm.status = 'approved'`,
+      [user.id]
+    );
 
-    if (error) {
-      console.error("Database error:", error);
-      return res.status(500).json({ error: "Failed to fetch user clubs" });
-    }
-
-    const clubs =
-      memberships?.map((membership) => ({
-        ...membership.club,
-        userRole: membership.role,
-      })) || [];
+    const clubs = result.rows.map((row) => ({
+      ...row.club,
+      userRole: row.role,
+    }));
 
     res.json(clubs);
   } catch (error) {
@@ -389,68 +279,34 @@ export const handleGetUserClubs = async (req: Request, res: Response) => {
 
 export const handleGetUserActivities = async (req: Request, res: Response) => {
   try {
-    // Check if Supabase is configured
-    if (!supabaseAdmin) {
-      // Return demo data for development
-      const demoActivities = [
-        {
-          id: "demo-1",
-          title: "Morning Cycling Session",
-          type: "cycling",
-          date: "2024-02-15",
-          time: "08:00",
-          location: "Oxford Countryside",
-          club: { name: "Oxford University Cycling Club" },
-        },
-        {
-          id: "demo-2",
-          title: "Beginner Climbing",
-          type: "climbing",
-          date: "2024-02-20",
-          time: "19:00",
-          location: "Westway Climbing Centre",
-          club: { name: "Westway Climbing Centre" },
-        },
-      ];
-      return res.json(demoActivities);
-    }
-
     const user = await getUserFromToken(req.headers.authorization || "");
 
     if (!user) {
-      // In demo mode, return sample data instead of 401 error
-      const demoActivities = [
-        {
-          id: "demo-1",
-          title: "Demo Activity",
-          type: "cycling",
-          date: "2024-02-15",
-          time: "08:00",
-          location: "Demo Location",
-          club: { name: "Demo Club" },
-        },
-      ];
-      return res.json(demoActivities);
+      return res.status(401).json({ error: "Authentication required" });
     }
 
-    const { data: activities, error } = await supabaseAdmin
-      .from("activities")
-      .select(
-        `
-        *,
-        organizer:profiles!organizer_id(id, full_name, email),
-        club:clubs(id, name)
-      `,
-      )
-      .eq("organizer_id", user.id)
-      .order("date", { ascending: true });
+    // Use raw SQL for JOIN query
+    const result = await db.query(
+      `SELECT 
+        a.*,
+        json_build_object(
+          'id', p.id,
+          'full_name', p.full_name,
+          'email', p.email
+        ) as organizer,
+        json_build_object(
+          'id', c.id,
+          'name', c.name
+        ) as club
+       FROM public.activities a
+       LEFT JOIN public.profiles p ON a.organizer_id = p.id
+       LEFT JOIN public.clubs c ON a.club_id = c.id
+       WHERE a.organizer_id = $1
+       ORDER BY a.date ASC`,
+      [user.id]
+    );
 
-    if (error) {
-      console.error("Database error:", error);
-      return res.status(500).json({ error: "Failed to fetch user activities" });
-    }
-
-    res.json(activities || []);
+    res.json(result.rows);
   } catch (error) {
     console.error("Server error:", error);
     res.status(500).json({ error: "Failed to fetch user activities" });
